@@ -262,6 +262,24 @@ await step('Turn load balancing off → vps-new is the single live server', asyn
   check(p.traffic_mode === 'single' && p.active_deployment_id === (await dep(S.new)).id, 'project back to one live server');
 });
 
+await step('Cloudflare Load Balancing: a half-way failure leaves nothing behind, and old leftovers are reused', async () => {
+  const ids = [(await dep(S.src)).id, (await dep(S.new)).id];
+  await fetch(`${CF}/__fail_next_lb?message=${encodeURIComponent('Lab: no Load Balancers permission')}`);
+  const { job } = await api('POST', `/projects/${project.id}/lb/enable`, { provider: 'cloudflare', members: ids });
+  const j = await waitJob(job, 'failed');
+  check(/no Load Balancers permission/.test(j.error || ''), 'the real Cloudflare error is shown');
+  let st = (await cfState()).lb;
+  check(!st.pools.length && !st.monitors.length && !st.lbs.length, 'undo deleted the monitor and pool it had created');
+  check((await proj()).traffic_mode === 'single', 'project still single-server');
+  // Leftovers from an older Switchboard that did not clean up: same pool name → Cloudflare says "value not unique".
+  const acc = `${CF}/client/v4/accounts/acc0123456789abcdef/load_balancers`;
+  const post = (path, body) => fetch(`${acc}/${path}`, { method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  await post('monitors', { description: `Switchboard: ${project.name}`, path: '/old' });
+  await post('pools', { name: `switchboard-${project.slug}`, origins: [] });
+  st = (await cfState()).lb;
+  check(st.pools.length === 1 && st.monitors.length === 1, 'leftover pool + monitor in place');
+});
+
 await step('Cloudflare Load Balancing (fake Cloudflare API)', async () => {
   const ids = [(await dep(S.src)).id, (await dep(S.new)).id];
   const { job } = await api('POST', `/projects/${project.id}/lb/enable`, { provider: 'cloudflare', members: ids, sticky: true });

@@ -89,9 +89,20 @@ function origins(members) {
  * Returns the new lb_config to store on the project.
  */
 export async function applyCloudflare(ctx, project, members, cfg) {
+  const next = { ...cfg };
+  try {
+    await applySteps(ctx, project, members, next);
+  } catch (e) {
+    e.lbConfig = next; // what was created before the failure, so it can be saved and undone
+    throw e;
+  }
+  return next;
+}
+
+async function applySteps(ctx, project, members, next) {
   const { records, account } = await zonesOf(project);
   const acc = `/accounts/${enc(account)}/load_balancers`;
-  const next = { ...cfg, account_id: account };
+  next.account_id = account;
 
   // Monitor
   if (next.monitor_id) {
@@ -99,6 +110,15 @@ export async function applyCloudflare(ctx, project, members, cfg) {
       await call('PUT', `${acc}/monitors/${enc(next.monitor_id)}`, monitorBody(project));
     } catch {
       next.monitor_id = null; // deleted in the Cloudflare dashboard → create again
+    }
+  }
+  // Left over from an earlier setup that failed half-way? Reuse it instead of piling up copies.
+  if (!next.monitor_id) {
+    const old = (await call('GET', `${acc}/monitors`)).find((x) => x.description === monitorBody(project).description);
+    if (old) {
+      await call('PUT', `${acc}/monitors/${enc(old.id)}`, monitorBody(project));
+      next.monitor_id = old.id;
+      ctx?.log('Cloudflare health monitor from an earlier attempt reused');
     }
   }
   if (!next.monitor_id) {
@@ -113,6 +133,15 @@ export async function applyCloudflare(ctx, project, members, cfg) {
       await call('PUT', `${acc}/pools/${enc(next.pool_id)}`, pool);
     } catch {
       next.pool_id = null;
+    }
+  }
+  // Pool names are unique in the account: one left from an earlier failed setup is taken over.
+  if (!next.pool_id) {
+    const old = (await call('GET', `${acc}/pools`)).find((x) => x.name === pool.name);
+    if (old) {
+      await call('PUT', `${acc}/pools/${enc(old.id)}`, pool);
+      next.pool_id = old.id;
+      ctx?.log('Cloudflare pool from an earlier attempt reused');
     }
   }
   if (!next.pool_id) {
@@ -149,9 +178,8 @@ export async function applyCloudflare(ctx, project, members, cfg) {
       ctx?.log(`Cloudflare load balancer for ${r.name} created`);
     }
     lbs[r.name] = id;
+    next.lbs = { ...lbs };
   }
-  next.lbs = lbs;
-  return next;
 }
 
 /** Origin health as Cloudflare sees it: { [ip]: true|false|null } (majority of data centers). */

@@ -44,7 +44,14 @@ export async function applyLb(ctx, projectId, { ensure = false } = {}) {
   const members = deploymentsOf(projectId);
   const cfg = lbConfig(project);
   if (project.lb_provider === 'cloudflare') {
-    const next = await applyCloudflare(ctx, project, members, cfg);
+    let next;
+    try {
+      next = await applyCloudflare(ctx, project, members, cfg);
+    } catch (e) {
+      // Keep the ids of what was already created, so "undo" can delete it (no leftovers in Cloudflare).
+      if (e.lbConfig) update('projects', projectId, { lb_config: JSON.stringify(e.lbConfig) });
+      throw e;
+    }
     update('projects', projectId, { lb_config: JSON.stringify(next) });
   } else {
     const lb = getServer(project.lb_server_id);

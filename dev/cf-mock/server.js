@@ -23,6 +23,7 @@ const zoneSettings = (id) => (settings[id] ||= { ...SETTINGS0 });
 const ACCOUNT = 'acc0123456789abcdef';
 const lb = { monitors: [], pools: [], lbs: [] };
 let lbSeq = 0;
+let failNextLb = null; // POST /__fail_next_lb {message}: the next zone load balancer create fails (test a half-way failure)
 const lbId = () => hid(`lb:${++lbSeq}:${Date.now()}`);
 const telegram = []; // messages "sent" to Telegram (the lab points TELEGRAM_API_BASE here)
 
@@ -105,7 +106,12 @@ http
   .createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     if (url.pathname === '/__state') return send(res, 200, { records, purges, telegram, lb, settings, origin_certs: originCerts });
+    if (url.pathname === '/__fail_next_lb') {
+      failNextLb = url.searchParams.get('message') || 'Authentication error';
+      return send(res, 200, { ok: true });
+    }
     if (url.pathname === '/__reset') {
+      failNextLb = null;
       lb.monitors.length = 0;
       lb.pools.length = 0;
       lb.lbs.length = 0;
@@ -213,6 +219,7 @@ http
         const list = lb[m[2]];
         if (!m[3] && req.method === 'GET') return ok(res, list);
         if (!m[3] && req.method === 'POST') {
+          if (m[2] === 'pools' && list.some((x) => x.name === json().name)) return fail(res, 400, 1003, 'A pool with that name already exists: value not unique');
           const item = { id: lbId(), ...json() };
           list.push(item);
           console.log(`LB ${m[2]} created ${item.id}${item.origins ? ' ' + JSON.stringify(item.origins.map((o) => [o.address, o.enabled])) : ''}`);
@@ -241,6 +248,11 @@ http
         const zl = lb.lbs.filter((x) => x.zone_id === m[1]);
         if (!m[2] && req.method === 'GET') return ok(res, zl);
         if (!m[2] && req.method === 'POST') {
+          if (failNextLb) {
+            const msg = failNextLb;
+            failNextLb = null;
+            return fail(res, 403, 10000, msg);
+          }
           const item = { id: lbId(), zone_id: m[1], ...json() };
           lb.lbs.push(item);
           console.log(`LB created for ${item.name}`);
