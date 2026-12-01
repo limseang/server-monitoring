@@ -84,6 +84,8 @@ await step('Reset the VPSs and the dashboard', async () => {
   sh(`${path.join(DIR, 'clone-setup.sh')} reset-lb`);
   // A previous (failed) run may have left vps-src's app stopped or its .env changed.
   on('vps-src', 'docker start shop-app-1 >/dev/null; f=/srv/shop/.env; [ -f $f.switchboard-bak ] && cp $f.switchboard-bak $f && rm -f $f.switchboard-bak; true');
+  // Undo the Laravel-style second env file of an earlier run.
+  on('vps-src', `cd /srv/shop && rm -f project.env project.env.switchboard-bak .env.switchboard-bak && sed -i -e 's#^    env_file: .*#    env_file: .env#' -e '/^    environment: { DB_HOST: db }$/d' docker-compose.yml && docker compose up -d app >/dev/null 2>&1; true`);
   for (let i = 0; i < 20 && !onOk('vps-src', 'curl -sf localhost:8080/up'); i++) await sleep(500);
   await fetch(`${CF}/__reset`);
   for (let i = 0; i < 30 && !onOk('vps-lb', 'pgrep sshd'); i++) await sleep(500);
@@ -133,7 +135,32 @@ await step('Set up the database server on vps-db (MySQL + Redis)', async () => {
   check(!JSON.stringify(list).includes('root_password'), 'passwords not sent to the browser');
 });
 
+// Like a real Laravel Docker stack: compose loads `env_file: [./.env, ../project/.env]` — the LATER file wins.
+const twoEnvFiles = (hardcoded) =>
+  on(
+    'vps-src',
+    `cd /srv/shop && printf 'DB_HOST=db\\nREDIS_HOST=redis\\nAPP_ENV=production\\n' > project.env && sed -i -e 's#^    env_file: .*#    env_file: [.env, ./project.env]#' -e '/^    environment: { DB_HOST: db }$/d' docker-compose.yml` +
+      (hardcoded ? ` && sed -i 's#^    env_file: .*#&\\n    environment: { DB_HOST: db }#' docker-compose.yml` : '') +
+      ' && docker compose up -d app >/dev/null 2>&1',
+  );
+const appEnv = (k) => on('vps-src', `docker exec shop-app-1 printenv ${k} || true`);
+
+await step('Move is refused (and undone) when docker-compose hard-codes DB_HOST', async () => {
+  twoEnvFiles(true);
+  check(appEnv('DB_HOST') === 'db', 'app container starts with DB_HOST=db');
+  const dbs = (await api('GET', '/db-servers')).servers[0];
+  const { job } = await api('POST', `/projects/${project.id}/db/move`, { db_server: dbs.id });
+  const j = await waitJob(job, 'failed');
+  check(/still uses the database at "db"/.test(j.error || '') && /environment:/.test(j.error || ''), 'the in-container check notices the app still uses "db" and names environment:');
+  check(/^DB_HOST=db$/m.test(on('vps-src', 'cat /srv/shop/.env')) && /^DB_HOST=db$/m.test(on('vps-src', 'cat /srv/shop/project.env')), '.env and project.env put back');
+  check(appEnv('REDIS_HOST') === 'redis', 'container recreated with the old settings');
+  check(!(await proj()).db_server_id, 'project still uses its own database');
+  for (let i = 0; i < 20 && !onOk('vps-src', 'curl -sf localhost:8080/up'); i++) await sleep(500);
+});
+
 await step('Move the shop database to vps-db', async () => {
+  twoEnvFiles(false);
+  check(appEnv('DB_HOST') === 'db', 'before: project.env wins (DB_HOST=db in the container)');
   const before = on('vps-src', "docker exec shop-db-1 mysql -uroot -prootpass-c -N shop -e 'SELECT COUNT(*) FROM orders' 2>/dev/null");
   const dbs = (await api('GET', '/db-servers')).servers[0];
   const { job } = await api('POST', `/projects/${project.id}/db/move`, { db_server: dbs.id });
@@ -141,6 +168,10 @@ await step('Move the shop database to vps-db', async () => {
   const env = on('vps-src', 'cat /srv/shop/.env');
   check(env.includes(`DB_HOST=${IP.db}`) && env.includes('SESSION_DRIVER=redis') && env.includes(`REDIS_HOST=${IP.db}`), '.env points at the database server (DB + Redis)');
   check(env.includes('APP_KEY=base64:clonetestkey'), 'other .env lines kept');
+  const penv = on('vps-src', 'cat /srv/shop/project.env');
+  check(penv.includes(`DB_HOST=${IP.db}`) && penv.includes(`REDIS_HOST=${IP.db}`) && penv.includes('APP_ENV=production'), 'the winning env_file (project.env) changed too, other lines kept');
+  check(onOk('vps-src', 'test -f /srv/shop/project.env.switchboard-bak'), 'old project.env kept as a backup');
+  check(appEnv('DB_HOST') === IP.db && appEnv('REDIS_HOST') === IP.db, 'container recreated: it really uses the database server now');
   check(onOk('vps-src', 'test -f /srv/shop/.env.switchboard-bak'), 'old .env kept as .env.switchboard-bak');
   const user = env.match(/^DB_USERNAME=(.*)$/m)[1];
   const pw = env.match(/^DB_PASSWORD=(.*)$/m)[1];
@@ -152,8 +183,36 @@ await step('Move the shop database to vps-db', async () => {
   check(!canConnect('vps-lb', IP.db, 6379), 'Redis blocked for vps-lb too');
   const p = await proj();
   check(p.shared_db?.host === IP.db && !('password' in p.shared_db), 'project shows the shared database (no password)');
+  check(p.shared_db?.check?.servers?.every((s) => s.state === 'ok'), 'connection check after the move: every app uses the shared database');
   const { job: b } = await api('POST', `/projects/${project.id}/backup-shared`);
   await waitJob(b);
+});
+
+await step('A server added to the project by hand gets through the database firewall', async () => {
+  const d = await api('POST', `/projects/${project.id}/deployments`, { server_id: S.lb.id, app_dir: '/srv/shop', db_type: 'none' });
+  let ok = false;
+  for (let i = 0; i < 60 && !ok; i++) {
+    ok = canConnect('vps-lb', IP.db, 3306);
+    if (!ok) await sleep(1000);
+  }
+  check(ok, 'vps-lb may connect right after it was added to the project');
+  await api('DELETE', `/deployments/${d.id}`);
+  const { job } = await api('POST', `/projects/${project.id}/db/firewall`);
+  await waitJob(job);
+  check(!canConnect('vps-lb', IP.db, 3306), '"Re-apply allow-list" takes it out again once it left the project');
+});
+
+await step('Shared database card: connection check catches an app that is not using it', async () => {
+  const r = await api('POST', `/projects/${project.id}/db/check`);
+  check(r.servers.length === 1 && r.servers[0].state === 'ok', 'vps-src: ok');
+  // Simulate the production bug: the winning env file goes back to the local database.
+  on('vps-src', "cd /srv/shop && cp project.env /tmp/pe && sed -i 's#^DB_HOST=.*#DB_HOST=db#' project.env && docker compose up -d app >/dev/null 2>&1");
+  const r2 = await api('POST', `/projects/${project.id}/db/check`);
+  check(r2.servers[0].state === 'wrong' && r2.servers[0].db === 'db', `vps-src flagged: uses "${r2.servers[0].db}"`);
+  check((await proj()).shared_db.check.servers[0].state === 'wrong', 'the warning is saved on the project (card shows it)');
+  on('vps-src', 'cd /srv/shop && cp /tmp/pe project.env && docker compose up -d app >/dev/null 2>&1');
+  for (let i = 0; i < 20 && !onOk('vps-src', 'curl -sf localhost:8080/up'); i++) await sleep(500);
+  check((await api('POST', `/projects/${project.id}/db/check`)).servers[0].state === 'ok', 'back to ok after the fix');
 });
 
 await step('Turn on load balancing with my own nginx on vps-lb', async () => {
@@ -180,6 +239,7 @@ await step('Add server: clone vps-src onto blank vps-new and put it in the pool'
   check(seen.has('ok vps-src') && seen.has('ok vps-new'), `visitors spread over both servers (${[...seen].join(', ')})`);
   check(canConnect('vps-new', IP.db, 3306), 'vps-new allowed through the database firewall');
   check(on('vps-new', 'cat /srv/shop/.env').includes(`DB_HOST=${IP.db}`), 'vps-new uses the shared database');
+  check(on('vps-new', 'docker exec shop-app-1 printenv DB_HOST') === IP.db, 'vps-new app container uses it too');
 });
 
 await step('Load balancer traffic: this project only, split by server', async () => {

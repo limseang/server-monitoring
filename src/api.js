@@ -47,7 +47,7 @@ import { previewReinstall, reinstallOptions, REINSTALL_OS } from './ops/reinstal
 import { isLb, lbConfig } from './ops/lb.js';
 import { METHODS as LB_METHODS, nginxConfig, lbLogPath } from './lb/nginx.js';
 import { cloudflareHealth } from './lb/cloudflare.js';
-import { ENGINE_NAMES, dbServerPublic, getDbServer } from './ops/dbserver.js';
+import { ENGINE_NAMES, dbServerPublic, getDbServer, queueDbFirewall, checkSharedDb } from './ops/dbserver.js';
 import { planUpgrade } from './ops/osupgrade.js';
 import { detectHostApps, publicHostApps, hostAppScript, hostAppLogsScript } from './ops/hostapps.js';
 import { PROVIDERS, CURRENCIES, isDate, localDate, parseRemindDays, money } from './billingcalc.js';
@@ -1013,6 +1013,22 @@ api.post('/projects/:id/db/move', (req, res) => {
   res.json({ job: lbEnqueue(req, p, 'db-move', `Move database to ${getServer(dbs.server_id)?.name} (${p.name})`, { db_server: dbs.id, maintenance: req.body.maintenance === undefined ? true : bool(req.body.maintenance), redis: req.body.redis === undefined ? true : bool(req.body.redis) }) });
 });
 
+/** Shared database card: re-apply the allow-list, or check what each app server really connects to. */
+api.post('/projects/:id/db/firewall', (req, res) => {
+  const p = lbProject(req, { needLb: false });
+  if (!p.db_server_id) throw bad('This project has no shared database');
+  const job = queueDbFirewall(p.id, who(req), { always: true });
+  if (!job) throw bad('The database server is not ready');
+  audit(req, 'info', `Database firewall re-applied for ${p.name}`, { projectId: p.id, jobId: job.id });
+  res.json({ job });
+});
+
+api.post('/projects/:id/db/check', async (req, res) => {
+  const p = mustProject(req.params.id);
+  if (!p.db_server_id) throw bad('This project has no shared database');
+  res.json({ servers: await checkSharedDb(p.id) });
+});
+
 api.post('/projects/:id/backup-shared', (req, res) => {
   const p = mustProject(req.params.id);
   if (!p.db_server_id) throw bad('This project has no shared database');
@@ -1824,6 +1840,7 @@ api.post('/projects/:id/deployments', (req, res) => {
   if (get('SELECT id FROM deployments WHERE project_id = ? AND server_id = ?', p.id, server.id)) throw bad(`${server.name} is already part of this project`);
   const id = insert('deployments', { ...deploymentInput(req.body), project_id: p.id, server_id: server.id, created_at: now() });
   audit(req, 'info', `${server.name} added to project ${p.name}`, { projectId: p.id, serverId: server.id });
+  queueDbFirewall(p.id, who(req)); // shared database: let the new server connect
   refreshDnsState(p.id).catch(() => {});
   checkProjectNow(p.id).catch(() => {});
   res.json(deploymentPublic(getDeployment(id), getProject(p.id)));
@@ -2424,6 +2441,7 @@ api.post('/projects/:id/ci/connect', (req, res) => {
     else row.db_type = 'none';
     insert('deployments', row);
     audit(req, 'info', `${server.name} added to project ${p.name} (standby${src ? `, same settings as ${src.server_name}` : ''}) to connect it to Git`, { projectId: p.id, serverId: server.id });
+    queueDbFirewall(p.id, who(req));
     refreshDnsState(p.id).catch(() => {});
     checkProjectNow(p.id).catch(() => {});
   } else if (req.body.app_dir) {

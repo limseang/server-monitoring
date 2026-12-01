@@ -665,6 +665,12 @@ defineJob('dbserver-setup', async (ctx, p) => {
   }
 });
 
+/** Re-apply the DB server's allow-list (a server joined a project, or the button on the Shared database card). */
+defineJob('db-firewall', async (ctx, p) => {
+  await refreshDbFirewall(ctx, Number(p.db_server));
+  bus.emit('state', {});
+});
+
 lbJob('db-move', async (ctx, project, p) => {
   await moveDatabase(ctx, project.id, p);
   alert('success', `${project.name}: database moved to the database server — every server now uses the same data`, { projectId: project.id, jobId: ctx.id, user: ctx.user, link: `#/projects/${project.id}` });

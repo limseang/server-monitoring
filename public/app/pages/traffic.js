@@ -59,7 +59,7 @@ export const TrafficTab = {
       const ok = await confirmBox({
         title: `Move the database of ${p.value.name} to ${dbs?.server_name}?`,
         message:
-          'Maintenance mode is on during the move (usually a minute or two). The database is copied and checked, then each app server gets a new .env (old one kept as .env.switchboard-bak) and is restarted. If anything fails, the old .env files are put back.',
+          'Maintenance mode is on during the move (usually a minute or two). The database is copied and checked, then on each app server every env file the app reads (.env and docker-compose env_file entries) gets the new settings (old ones kept as .switchboard-bak), the containers are recreated, and Switchboard checks inside the app that it really uses the database server. If anything fails, the old files are put back.',
         confirmText: 'Move database',
       });
       if (ok) runJob(http.post(`/projects/${p.value.id}/db/move`, { db_server: f.moveTo }));
@@ -79,7 +79,27 @@ export const TrafficTab = {
       }
     }
     const backupShared = () => runJob(http.post(`/projects/${p.value.id}/backup-shared`));
-    return { p, info, dbServers, f, weights, lb, hasDb, STATE, cfHealth, enable, setupDb, scaleOut, drain, add, setWeight, moveDb, turnOff, saveDrain, backupShared };
+    const reapplyFirewall = () => runJob(http.post(`/projects/${p.value.id}/db/firewall`));
+    // App servers whose IP is not on the DB server's allow-list (they can't connect).
+    const notAllowed = computed(() => (info.value?.db_server ? p.value.deployments.filter((d) => d.server_ip && !info.value.db_server.allowed.includes(d.server_ip)) : []));
+    // App servers whose app does NOT use the shared database (last check, by the monitor or the button).
+    const dbCheck = computed(() => p.value.shared_db?.check || null);
+    const notConnected = computed(() => (dbCheck.value?.servers || []).filter((s) => s.state === 'wrong'));
+    const checking = ref(false);
+    async function checkDb() {
+      checking.value = true;
+      try {
+        const r = await http.post(`/projects/${p.value.id}/db/check`);
+        const bad = (r.servers || []).filter((s) => s.state === 'wrong').length;
+        toast(bad ? `${bad} server(s) not using the shared database` : 'Every app server uses the shared database', bad ? 'error' : 'success');
+        emit('reload');
+      } catch (e) {
+        toast(e.message, 'error');
+      } finally {
+        checking.value = false;
+      }
+    }
+    return { p, info, dbServers, f, weights, lb, hasDb, STATE, cfHealth, enable, setupDb, scaleOut, drain, add, setWeight, moveDb, turnOff, saveDrain, backupShared, reapplyFirewall, notAllowed, dbCheck, notConnected, checking, checkDb };
   },
   template: `
   <div class="stack">
@@ -145,8 +165,16 @@ export const TrafficTab = {
             <div><span>Database</span><span class="mono">{{ p.shared_db.name }} · user {{ p.shared_db.user }}</span></div>
             <div><span>Redis</span><span>{{ p.shared_db.redis ? 'sessions + cache' : 'not used' }}</span></div>
             <div><span>Allowed</span><span class="mono small">{{ info.db_server.allowed.join(', ') }}</span></div>
+            <div><span>Apps connected</span><span v-if="dbCheck" class="small">
+              <span v-for="s in dbCheck.servers" :key="s.deployment_id" class="badge" style="margin-right:4px" :class="{ ok: 'badge-green', wrong: 'badge-red', unknown: 'badge-gray' }[s.state]" :title="s.db ? s.server_name + ' uses ' + s.db + ' (' + s.how + ')' : s.how">{{ s.server_name }}: {{ s.state === 'ok' ? '✓' : s.state === 'wrong' ? s.db : '?' }}</span>
+              <span class="muted">checked <ago :at="dbCheck.at" /></span></span><span v-else class="muted small">not checked yet</span></div>
           </div>
-          <div class="row gap-8"><button class="btn btn-sm" @click="backupShared">Back up now</button><span class="hint">Backups and the backup schedule now use this database.</span></div>
+          <div v-if="notConnected.length" class="alert alert-error"><span class="alert-icon">✖</span><span><b>{{ notConnected.map(s => s.server_name).join(', ') }} {{ notConnected.length > 1 ? 'are' : 'is' }} not using the shared database</b> — the app there connects to {{ notConnected.map(s => s.db).join(', ') }} instead of {{ p.shared_db.host }}. Its writes go to a local database that the backups here don't cover. Usually another env file wins over .env (e.g. docker-compose <span class="mono">env_file: [./.env, ../project/.env]</span>) — set DB_HOST / REDIS_HOST to {{ p.shared_db.host }} there and recreate the containers (<span class="mono">docker compose up -d --force-recreate</span>).</span></div>
+          <div v-if="notAllowed.length" class="alert alert-warn"><span class="alert-icon">⚠</span><span>{{ notAllowed.map(d => d.server_name + ' (' + d.server_ip + ')').join(', ') }} {{ notAllowed.length > 1 ? 'are' : 'is' }} not on the database allow-list, so {{ notAllowed.length > 1 ? 'they' : 'it' }} can't connect. Switchboard fixes this within a few minutes, or use "Re-apply allow-list".</span></div>
+          <div class="row gap-8 wrap"><button class="btn btn-sm" @click="backupShared">Back up now</button>
+            <button class="admin-only btn btn-sm" @click="reapplyFirewall" title="Write the firewall on the database server again with every app server of its projects">Re-apply allow-list</button>
+            <button class="btn btn-sm" @click="checkDb" :disabled="checking">{{ checking ? 'Checking…' : 'Check connections' }}</button>
+            <span class="hint">Backups and the backup schedule now use this database.</span></div>
         </template>
         <template v-else-if="!hasDb"><div class="small muted">This project has no database — nothing to share.</div></template>
         <template v-else>
