@@ -16,7 +16,7 @@ import { runClone } from './clone.js';
 import { hostAppScript } from './hostapps.js';
 import { ownContainerId } from './wipe.js';
 import { checkProjectNow, collectMetrics } from '../monitor.js';
-import { isLb, addMember, drainMember, moveTraffic, whileDrained, enableLb, disableLb, applyLb, saveRuntime } from './lb.js';
+import { isLb, addMember, drainMember, moveTraffic, whileDrained, enableLb, disableLb, applyLb, saveRuntime, setLbTls } from './lb.js';
 import { setupDbServer, moveDatabase, sharedDbDep, refreshDbFirewall } from './dbserver.js';
 import { ensureLocal } from './backupstore.js';
 import { runOsUpgrade } from './osupgrade.js';
@@ -585,6 +585,10 @@ lbJob('lb-member', async (ctx, project, p) => {
 });
 
 /** Automatic: health changed (own nginx) → re-apply who gets visitors. */
+lbJob('lb-tls', async (ctx, project, p) => {
+  await setLbTls(ctx, project.id, p);
+});
+
 lbJob('lb-apply', async (ctx, project) => {
   if (!isLb(project)) return;
   await applyLb(ctx, project.id);

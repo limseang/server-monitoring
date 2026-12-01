@@ -17,6 +17,8 @@ export const TrafficTab = {
     const info = ref(null);
     const dbServers = ref([]);
     const f = reactive({ moveTo: null, offTarget: null, drain: props.project.drain_seconds ?? 30 });
+    const tls = reactive({ cert: props.project.lb_config?.tls_cert || '', key: props.project.lb_config?.tls_key || '', open: false });
+    const saveTls = () => runJob(http.post(`/projects/${props.project.id}/lb/tls`, { tls_cert: tls.cert, tls_key: tls.key }));
     const weights = reactive({});
     const lb = computed(() => props.project.traffic_mode === 'lb');
     async function load() {
@@ -78,7 +80,7 @@ export const TrafficTab = {
       }
     }
     const backupShared = () => runJob(http.post(`/projects/${p.value.id}/backup-shared`));
-    return { p, info, dbServers, f, weights, lb, hasDb, STATE, cfHealth, enable, setupDb, scaleOut, drain, add, setWeight, moveDb, turnOff, saveDrain, backupShared };
+    return { p, info, dbServers, f, tls, saveTls, weights, lb, hasDb, STATE, cfHealth, enable, setupDb, scaleOut, drain, add, setWeight, moveDb, turnOff, saveDrain, backupShared };
   },
   template: `
   <div class="stack">
@@ -100,6 +102,16 @@ export const TrafficTab = {
             <div v-if="p.lb_provider === 'own'"><span>Spreading</span><span>{{ { least_conn: 'least busy server', round_robin: 'take turns', ip_hash: 'same visitor → same server' }[p.lb_config.method] || 'least busy server' }}{{ p.lb_config.tls_cert ? ' · HTTPS on the LB' : ' · HTTP only on the LB (Cloudflare "Flexible")' }}</span></div>
             <div><span>Last change</span><span><ago v-if="p.lb_state.applied_at" :at="p.lb_state.applied_at" /><span v-else>—</span></span></div>
           </div>
+          <div v-if="info && info.https_problem" class="alert alert-error"><span class="alert-icon">✖</span><div class="grow">
+            <b>Visitors may not reach {{ p.name }} through the load balancer.</b> {{ info.https_problem }}
+            <div class="form-row mt-8"><div class="field"><label>Certificate path on {{ info.lb_server ? info.lb_server.name : 'the LB' }}</label><input v-model="tls.cert" class="code" placeholder="/etc/ssl/cloudflare/origin.pem"></div>
+              <div class="field"><label>Key path</label><input v-model="tls.key" class="code" placeholder="/etc/ssl/cloudflare/origin.key"></div></div>
+            <div class="row gap-8 mt-8"><button class="btn btn-primary btn-sm" @click="saveTls" :disabled="!tls.cert || !tls.key">Turn on HTTPS on the load balancer</button>
+              <span class="hint">nginx is tested first; if anything fails the old setup stays.</span></div></div></div>
+          <div v-else-if="p.lb_provider === 'own'" class="small"><a href="" @click.prevent="tls.open = !tls.open">{{ p.lb_config.tls_cert ? 'Change' : 'Add' }} the HTTPS certificate of the load balancer</a>
+            <div v-if="tls.open" class="form-row mt-8"><div class="field"><label>Certificate path</label><input v-model="tls.cert" class="code" placeholder="/etc/ssl/cloudflare/origin.pem"></div>
+              <div class="field"><label>Key path</label><input v-model="tls.key" class="code" placeholder="/etc/ssl/cloudflare/origin.key"></div>
+              <div class="field" style="align-self:flex-end"><button class="btn btn-sm" @click="saveTls">Save</button></div></div></div>
           <div v-if="p.lb_state.error" class="alert alert-error"><span class="alert-icon">✖</span><span>Last load balancer change failed: {{ p.lb_state.error }}</span></div>
           <div v-if="p.lb_provider === 'own'" class="hint">The load balancer server is a single point of failure — Switchboard checks it every minute and alerts you if it stops answering.</div>
           <div v-if="p.sync_paths" class="alert alert-warn"><span class="alert-icon">⚠</span><span>This project has upload folders ({{ p.sync_paths.split('\\n')[0] }}…). Each server keeps its own copy, so a file uploaded on one server is missing on the others. Use S3/R2 storage for uploads when load balancing.</span></div>

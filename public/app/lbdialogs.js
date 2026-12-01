@@ -1,4 +1,4 @@
-import { ref, reactive, computed } from '/vendor/vue.js';
+import { ref, reactive, computed, onMounted } from '/vendor/vue.js';
 import { store, http, toast, closeDialog, showJob } from './lib.js';
 import { Modal } from './components.js';
 
@@ -39,9 +39,18 @@ export const LbSetupDialog = {
     const needsDb = computed(() => hasDb && !p.db_server_id);
     const busy = ref(false);
     const toggle = (id) => (f.members = f.members.includes(id) ? f.members.filter((x) => x !== id) : [...f.members, id]);
-    const canStart = computed(() => f.members.length && (f.provider === 'cloudflare' || f.lb_server) && (!needsDb.value || f.force));
+        const canStart = computed(() => f.members.length && (f.provider === 'cloudflare' || f.lb_server) && (!needsDb.value || f.force) && !needsTls.value);
     const submit = () => start(busy, `/projects/${p.id}/lb/enable`, f);
-    return { p, f, servers, projectServerIds, lbServer, needsDb, busy, toggle, canStart, submit, closeDialog };
+    // Cloudflare SSL "Full"/"Full (strict)" connects to the LB on 443 — then the LB needs a certificate.
+    const cfSsl = ref([]);
+    onMounted(async () => {
+      try {
+        cfSsl.value = (await http.get(`/projects/${p.id}/lb`)).cf_ssl || [];
+      } catch {}
+    });
+    const httpsMode = computed(() => cfSsl.value.find((z) => z.ssl === 'full' || z.ssl === 'strict'));
+    const needsTls = computed(() => f.provider === 'own' && httpsMode.value && !(f.tls_cert && f.tls_key));
+    return { p, f, cfSsl, httpsMode, needsTls, servers, projectServerIds, lbServer, needsDb, busy, toggle, canStart, submit, closeDialog };
   },
   template: `
   <modal :title="'Turn on load balancing — ' + p.name" size="lg" @close="closeDialog">
@@ -69,6 +78,7 @@ export const LbSetupDialog = {
           <div class="field"><label>TLS certificate path <span class="muted">(optional)</span></label><input v-model="f.tls_cert" class="code" placeholder="/etc/ssl/cloudflare-origin.pem"></div>
           <div class="field"><label>TLS key path</label><input v-model="f.tls_key" class="code" placeholder="/etc/ssl/cloudflare-origin.key"></div>
         </div>
+        <div v-if="needsTls" class="alert alert-error"><span class="alert-icon">✖</span><span>Cloudflare SSL for <b>{{ httpsMode.zone_name }}</b> is <b>{{ httpsMode.ssl === 'strict' ? 'Full (strict)' : 'Full' }}</b>: Cloudflare will connect to the load balancer with HTTPS. Fill in the certificate and key paths (e.g. the Cloudflare Origin Certificate, copied to the load balancer server) — without them another site on that server would answer and the app stops working.</span></div>
         <div class="hint">Files on the load balancer server. Needed for Cloudflare SSL "Full (strict)" — e.g. the same Cloudflare Origin Certificate as your app servers. Without them the load balancer listens on port 80 only (Cloudflare SSL mode "Flexible").</div>
       </template>
       <template v-else>

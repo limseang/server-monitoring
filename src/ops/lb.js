@@ -12,7 +12,8 @@
  */
 import { update, now, tx } from '../db.js';
 import { getProject, getServer, getDeployment, deploymentsOf, parseJSON } from '../models.js';
-import { probe, httpCheck } from '../health.js';
+import { probe, httpCheck, certCheck } from '../health.js';
+import * as cf from '../cloudflare.js';
 import { sleep } from '../util.js';
 import { connectTo } from './remote.js';
 import { pointDnsTo, refreshDnsState } from './dns.js';
@@ -199,6 +200,80 @@ export async function whileDrained(ctx, projectId, dep, fn) {
   }
 }
 
+/* ------------------------------------------------------------------ HTTPS between Cloudflare and the LB */
+
+/** Cloudflare SSL mode of each zone the project's records are in ([{ zone_id, zone_name, ssl, error }]). */
+export async function cloudflareSslModes(project) {
+  const linked = parseJSON(project.dns_records, []);
+  const zones = [...new Map(linked.map((r) => [r.zone_id, r.zone_name])).entries()];
+  return Promise.all(
+    zones.map(async ([zone_id, zone_name]) => {
+      try {
+        return { zone_id, zone_name, ssl: await cf.getZoneSetting(zone_id, 'ssl'), error: null };
+      } catch (e) {
+        return { zone_id, zone_name, ssl: null, error: e.message };
+      }
+    }),
+  );
+}
+
+/**
+ * With Cloudflare SSL "Full" or "Full (strict)", Cloudflare connects to the load balancer on port 443.
+ * The nginx LB only listens on 443 when it has a certificate — without one, ANOTHER site on that server
+ * answers (wrong site, 404s, error 526) and the app stops working. Returns why, or null when fine.
+ */
+export function lbHttpsProblem(modes, cfg, lbServer) {
+  if (cfg.tls_cert) return null;
+  const z = modes.find((m) => m.ssl === 'full' || m.ssl === 'strict');
+  if (!z) return null;
+  const mode = z.ssl === 'strict' ? 'Full (strict)' : 'Full';
+  return `Cloudflare SSL for ${z.zone_name || 'this domain'} is "${mode}", so Cloudflare connects to the load balancer ${lbServer?.name || ''} with HTTPS (port 443). Without a certificate the load balancer only listens on port 80, and another site on that server would answer instead. Give the TLS certificate + key paths on ${lbServer?.name || 'the load balancer'} (e.g. the same Cloudflare Origin Certificate as your app servers), or set Cloudflare SSL to "Flexible".`;
+}
+
+/** Through the LB on port 443, the way Cloudflare "Full"/"Full (strict)" connects. Throws when it would break. */
+export async function testLbHttps(ctx, project, lb, { force = false } = {}) {
+  const host = project.health_host || project.domain;
+  ctx.step(`Test the load balancer over HTTPS: https://${lb.ip}${project.health_path || '/'} (Host: ${host || lb.ip})`);
+  let s;
+  for (let i = 0; i < 5; i++) {
+    s = await httpCheck({ ip: lb.ip, host, scheme: 'https', port: 443, path: project.health_path || '/', expect: project.health_expect, keyword: project.health_keyword || '' });
+    if (s.ok) break;
+    await sleep(2000);
+  }
+  if (!s.ok && !force) throw new Error(`The load balancer does not answer correctly over HTTPS (${s.error}) — check the certificate paths. DNS was not changed.`);
+  ctx.log(`Load balancer answers over HTTPS — HTTP ${s.code} in ${s.ms} ms`);
+  if ((await cloudflareSslModes(project)).some((z) => z.ssl === 'strict')) {
+    const c = await certCheck({ host: lb.ip, servername: host, port: 443, timeoutMs: 8000 });
+    const ok = c.ok && c.days_left >= 0 && (c.trusted || /cloudflare/i.test(c.issuer || ''));
+    if (!ok) throw new Error(`Cloudflare SSL is "Full (strict)" but the certificate on ${lb.name} would be refused (${c.ok ? `${c.issuer || 'self-signed'}${c.days_left < 0 ? ', expired' : ''}` : c.error}) — visitors would get error 526. Use a Cloudflare Origin Certificate. DNS was not changed.`);
+    ctx.log(`Certificate OK for strict mode (${c.issuer}, ${c.days_left} days left)`);
+  }
+}
+
+/** Add (or change / remove) the certificate of a running nginx LB. Puts the old setup back if it fails. */
+export async function setLbTls(ctx, projectId, { tls_cert, tls_key }) {
+  const project = getProject(projectId);
+  if (!isLb(project) || project.lb_provider !== 'own') throw new Error('Only a load balancer on your own server (nginx) has certificate files');
+  const lb = getServer(project.lb_server_id);
+  const before = lbConfig(project);
+  const cfg = { ...before, tls_cert: tls_cert || '', tls_key: tls_key || '' };
+  if (!cfg.tls_cert) {
+    const problem = lbHttpsProblem(await cloudflareSslModes(project), cfg, lb);
+    if (problem) throw new Error(`${problem} Nothing was changed.`);
+  }
+  update('projects', projectId, { lb_config: JSON.stringify(cfg) });
+  try {
+    ctx.step(`Write the nginx config on ${lb.name}${cfg.tls_cert ? ` with HTTPS (${cfg.tls_cert})` : ' (HTTP only)'}`);
+    await applyLb(ctx, projectId);
+    if (cfg.tls_cert) await testLbHttps(ctx, getProject(projectId), lb);
+  } catch (e) {
+    ctx.warn('Putting the previous load balancer setup back');
+    update('projects', projectId, { lb_config: JSON.stringify(before) });
+    await applyLb(ctx, projectId).catch((e2) => ctx.warn(`Could not put it back: ${e2.message}`));
+    throw e;
+  }
+}
+
 /* ------------------------------------------------------------------ mode switch */
 
 export async function enableLb(ctx, projectId, opts) {
@@ -216,6 +291,11 @@ export async function enableLb(ctx, projectId, opts) {
     const lb = getServer(Number(opts.lb_server));
     if (!lb) throw new Error('Choose the server that will run nginx as the load balancer');
     if (deps.some((d) => d.server_id === lb.id)) ctx.warn(`${lb.name} is also an app server of this project — fine for testing, but a separate small server is safer`);
+    ctx.step('Check Cloudflare SSL mode (does Cloudflare talk to the load balancer with HTTPS?)');
+    const modes = await cloudflareSslModes(project);
+    for (const z of modes) ctx.log(`${z.zone_name || z.zone_id}: SSL ${z.ssl || `unknown (${z.error})`}`);
+    const problem = lbHttpsProblem(modes, cfg, lb);
+    if (problem) throw new Error(`${problem} Nothing was changed.`);
   }
   ctx.step('Health check the servers that will get visitors');
   for (const id of ids) {
@@ -248,6 +328,7 @@ export async function enableLb(ctx, projectId, opts) {
       }
       if (!r.ok && !opts.force) throw new Error(`The load balancer does not answer correctly (${r.error}). DNS was not changed.`);
       ctx.log(`Load balancer answers — HTTP ${r.code} in ${r.ms} ms`);
+      if (cfg.tls_cert) await testLbHttps(ctx, project, lb, { force: opts.force });
       ctx.step(`Point Cloudflare DNS to the load balancer ${lb.name} (${lb.ip})`);
       await pointDnsTo(ctx, project, lbAsTarget(lb));
     } else {

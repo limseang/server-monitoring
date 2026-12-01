@@ -44,7 +44,7 @@ import { previewClone } from './ops/clone.js';
 import { previewCopy, portMap } from './ops/copyproject.js';
 import { previewReset, resetOptions, removalProblem, deleteProjectRecord, safeDir } from './ops/wipe.js';
 import { previewReinstall, reinstallOptions, REINSTALL_OS } from './ops/reinstall.js';
-import { isLb, lbConfig } from './ops/lb.js';
+import { isLb, lbConfig, cloudflareSslModes, lbHttpsProblem } from './ops/lb.js';
 import { METHODS as LB_METHODS, nginxConfig } from './lb/nginx.js';
 import { cloudflareHealth } from './lb/cloudflare.js';
 import { ENGINE_NAMES, dbServerPublic, getDbServer } from './ops/dbserver.js';
@@ -889,7 +889,22 @@ api.get('/projects/:id/lb', async (req, res) => {
   const lbs = getServer(p.lb_server_id);
   if (lbs) out.nginx_preview = nginxConfig(p, deps, lbs, cfg);
   out.db_server = dbServerPublic(p.db_server_id ? getDbServer(p.db_server_id) : null);
+  // Cloudflare SSL mode: with "Full"/"Full (strict)" an nginx LB needs a certificate (it gets HTTPS on 443).
+  if (parseJSON(p.dns_records, []).length && getSetting('cf_token')) {
+    out.cf_ssl = await cloudflareSslModes(p).catch(() => []);
+    if (isLb(p) && p.lb_provider === 'own') out.https_problem = lbHttpsProblem(out.cf_ssl, cfg, lbs);
+  }
   res.json(out);
+});
+
+// HTTPS on a running nginx LB: add, change or remove its certificate files (nginx -t first, old setup back on failure).
+api.post('/projects/:id/lb/tls', (req, res) => {
+  const p = lbProject(req);
+  if (p.lb_provider !== 'own') throw bad('Only a load balancer on your own server (nginx) has certificate files');
+  const params = { tls_cert: str(req.body.tls_cert, 300), tls_key: str(req.body.tls_key, 300) };
+  for (const k of ['tls_cert', 'tls_key']) if (params[k] && !/^\/[A-Za-z0-9._\/-]+$/.test(params[k])) throw bad('Certificate paths must be absolute paths on the load balancer server');
+  if (!!params.tls_cert !== !!params.tls_key) throw bad('Give both the certificate and the key path (or neither)');
+  res.json({ job: lbEnqueue(req, p, 'lb-tls', `${params.tls_cert ? 'HTTPS on' : 'HTTP only on'} the load balancer (${p.name})`, params) });
 });
 
 api.post('/projects/:id/lb/enable', (req, res) => {

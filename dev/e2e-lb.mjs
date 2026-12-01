@@ -43,6 +43,10 @@ const onOk = (vps, cmd) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cfState = async () => (await fetch(`${CF}/__state`)).json();
+let zoneId;
+// Cloudflare SSL mode of shop.test in the fake Cloudflare (off / flexible / full / strict)
+const setSsl = (value) =>
+  fetch(`${CF}/client/v4/zones/${zoneId}/settings/ssl`, { method: 'PATCH', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ value }) }).then((r) => r.json());
 const viaLb = (host = 'shop.test') => on('vps-lb', `curl -s --max-time 5 -H 'Host: ${host}' http://localhost/`);
 const canConnect = (from, ip, port) => onOk(from, `timeout 4 bash -c '</dev/tcp/${ip}/${port}'`);
 
@@ -100,6 +104,7 @@ await step('Reset the VPSs and the dashboard', async () => {
 await step('Project on vps-src (one live server)', async () => {
   const zones = await api('GET', '/cloudflare/zones');
   const zone = zones.find((z) => z.name === 'shop.test');
+  zoneId = zone.id;
   const recs = (await api('GET', `/cloudflare/zones/${zone.id}/records`)).filter((r) => ['shop.test', 'www.shop.test'].includes(r.name));
   project = await api('POST', '/projects', {
     name: 'LB Shop',
@@ -156,6 +161,17 @@ await step('Move the shop database to vps-db', async () => {
   await waitJob(b);
 });
 
+await step('Cloudflare SSL "Full" + LB without a certificate is refused (another site would answer on 443)', async () => {
+  await setSsl('full');
+  const { job } = await api('POST', `/projects/${project.id}/lb/enable`, { provider: 'own', lb_server: S.lb.id });
+  const j = await waitJob(job, 'failed');
+  check(/"Full".*port 443.*certificate/s.test(j.error || ''), 'explains: Cloudflare uses HTTPS, the LB needs a certificate');
+  check((await proj()).traffic_mode === 'single', 'project still single-server');
+  check((await cfState()).records.find((r) => r.name === 'shop.test').content === IP.src, 'DNS not changed');
+  check(!onOk('vps-lb', 'test -f /etc/nginx/conf.d/switchboard-lb-shop.conf'), 'nothing written on vps-lb');
+  await setSsl('flexible');
+});
+
 await step('Turn on load balancing with my own nginx on vps-lb', async () => {
   const { job } = await api('POST', `/projects/${project.id}/lb/enable`, { provider: 'own', lb_server: S.lb.id, method: 'round_robin' });
   await waitJob(job);
@@ -168,6 +184,28 @@ await step('Turn on load balancing with my own nginx on vps-lb', async () => {
   check(p.traffic_mode === 'lb' && p.deployments[0].lb_state === 'active', 'project is load balanced, vps-src gets visitors');
   const dns = await api('POST', `/projects/${project.id}/dns/refresh`);
   check(dns && !dns.drift, 'no DNS drift reported (records point at the LB)');
+});
+
+await step('HTTPS on the running load balancer (certificate added later)', async () => {
+  await setSsl('strict');
+  const info = await api('GET', `/projects/${project.id}/lb`);
+  check(/Full \(strict\)/.test(info.https_problem || ''), 'Traffic tab warns: strict mode but no certificate on the LB');
+  on('vps-lb', "mkdir -p /etc/ssl/lab && openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=shop.test' -keyout /etc/ssl/lab/shop.key -out /etc/ssl/lab/shop.pem 2>/dev/null");
+  const certs = { tls_cert: '/etc/ssl/lab/shop.pem', tls_key: '/etc/ssl/lab/shop.key' };
+  const { job: bad } = await api('POST', `/projects/${project.id}/lb/tls`, certs);
+  const jb = await waitJob(bad, 'failed');
+  check(/strict.*526/s.test(jb.error || ''), 'self-signed certificate refused in strict mode (error 526 explained)');
+  check(!/listen 443/.test(on('vps-lb', 'cat /etc/nginx/conf.d/switchboard-lb-shop.conf')), 'old setup put back (no 443)');
+  const { job: badPath } = await api('POST', `/projects/${project.id}/lb/tls`, { tls_cert: '/etc/ssl/lab/missing.pem', tls_key: '/etc/ssl/lab/missing.key' });
+  await waitJob(badPath, 'failed');
+  check(viaLb() === 'ok vps-src', 'a missing certificate file breaks nothing (nginx -t, old config kept)');
+  await setSsl('full');
+  const { job } = await api('POST', `/projects/${project.id}/lb/tls`, certs);
+  const j = await waitJob(job);
+  check(/answers over HTTPS/.test(j.log), 'LB tested over HTTPS before finishing');
+  check(on('vps-lb', "curl -sk --max-time 5 -H 'Host: shop.test' https://localhost/up") === 'ok vps-src', 'https://shop.test through the LB → "ok vps-src"');
+  check(!(await api('GET', `/projects/${project.id}/lb`)).https_problem, 'warning gone');
+  await setSsl('flexible');
 });
 
 await step('Add server: clone vps-src onto blank vps-new and put it in the pool', async () => {
