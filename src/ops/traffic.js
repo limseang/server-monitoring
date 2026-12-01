@@ -279,11 +279,13 @@ async function readTraffic(server) {
         .map((m) => ({ type: m[1], path: m[2] }));
       st.discovered_at = new Date().toISOString();
     }
-    // Load balancer logs of projects on this server: read them right away (not only after the next discovery).
-    const lbLogs = new Map(
-      all("SELECT id, slug FROM projects WHERE traffic_mode = 'lb' AND lb_provider = 'own' AND lb_server_id = ?", server.id).map((p) => [lbLogPath(p), p.id]),
-    );
-    for (const f of lbLogs.keys()) if (!st.sources.some((s) => s.type === 'file' && s.path === f)) st.sources.push({ type: 'file', path: f });
+    // A project's LB log is known by its file name — also lines still unread when its load balancer was just
+    // turned off or moved. Logs of load balancers running here now are read right away (not only after discovery).
+    const lbLogs = new Map(all('SELECT id, slug FROM projects').map((p) => [lbLogPath(p), p.id]));
+    for (const p of all("SELECT slug FROM projects WHERE traffic_mode = 'lb' AND lb_provider = 'own' AND lb_server_id = ?", server.id)) {
+      const f = lbLogPath(p);
+      if (!st.sources.some((s) => s.type === 'file' && s.path === f)) st.sources.push({ type: 'file', path: f });
+    }
     if (!st.sources.length) {
       update('servers', server.id, { traffic_state: JSON.stringify({ ...st, error: 'No nginx access log found on this server' }) });
       return 0;

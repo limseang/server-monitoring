@@ -14,14 +14,14 @@ import { useLive, LivePill } from './live.js';
  */
 
 const STATE = { active: ['badge-green', 'Gets visitors'], draining: ['badge-amber', 'Draining'], off: ['badge-gray', 'Out'] };
-const PALETTE = ['var(--accent)', 'var(--blue)', '#2dd4bf', '#f472b6', '#a3e635', '#fb923c', '#c084fc', '#facc15'];
+const PALETTE = ['var(--accent)', '#2dd4bf', 'var(--blue)', '#f472b6', '#a3e635', '#fb923c', '#c084fc', '#facc15'];
 const RANGES = [[15, '15 min'], [60, '1 hour'], [360, '6 hours'], [1440, '24 hours'], [10080, '7 days']];
 const STATUSES = [['', 'All'], ['2', '2xx'], ['3', '3xx'], ['4', '4xx'], ['5', '5xx']];
 
 const fmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Number(n || 0).toLocaleString());
 const statusCls = (s) => (s >= 500 ? 'st-5' : s >= 400 ? 'st-4' : s >= 300 ? 'st-3' : 'st-2');
 const msCls = (ms) => (ms == null ? '' : ms >= 1000 ? 'text-red' : ms >= 300 ? 'text-amber' : 'muted');
-const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 const dayOf = (t) => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const keyOf = (e) => `${e.t}|${e.ip}|${e.method}|${e.path}|${e.status}|${e.ms}|${e.upstream}`;
 
@@ -50,8 +50,13 @@ export const LbExplorer = {
       }
     }
     let logBusy = false;
+    let again = null; // a reload asked for while one runs (e.g. a filter changed during live tail): runs right after
     async function loadLogs({ reset = false } = {}) {
-      if (!own.value || logBusy) return;
+      if (!own.value) return;
+      if (logBusy) {
+        again = { reset: reset || again?.reset };
+        return;
+      }
       logBusy = true;
       try {
         const q = new URLSearchParams({ lines: '300', minutes: String(minutes.value) });
@@ -59,8 +64,15 @@ export const LbExplorer = {
         const d = await http.get(`/projects/${props.project.id}/lb/logs?${q}`);
         if (reset) seen.clear();
         const now = new Set();
+        // Same request twice in one second: number them, counted from the oldest so a line keeps its key.
+        const n = new Map();
+        for (let i = d.entries.length - 1; i >= 0; i--) {
+          const e = d.entries[i];
+          const k = keyOf(e);
+          n.set(k, (n.get(k) || 0) + 1);
+          e.key = `${k}#${n.get(k)}`;
+        }
         for (const e of d.entries) {
-          e.key = keyOf(e);
           if (seen.size && !seen.has(e.key)) now.add(e.key);
         }
         for (const e of d.entries) seen.add(e.key);
@@ -71,6 +83,11 @@ export const LbExplorer = {
         logErr.value = e.message;
       } finally {
         logBusy = false;
+        if (again) {
+          const next = again;
+          again = null;
+          loadLogs(next);
+        }
       }
     }
     const refresh = () => loadSummary().then(() => loadLogs());
@@ -187,7 +204,7 @@ export const LbExplorer = {
             <div v-if="open === e.key" class="lbx-detail">
               <div class="kv">
                 <div><span>Time</span><span class="mono">{{ dayOf(e.t) }} <span class="muted">({{ e.t }})</span></span></div>
-                <div><span>Request</span><span class="mono" style="word-break:break-all">{{ e.method }} {{ e.host ? 'https://' + e.host : '' }}{{ e.path }} <span class="muted">{{ e.proto }}</span></span></div>
+                <div><span>Request</span><span class="mono" style="word-break:break-all">{{ e.method }} {{ e.host || '' }}{{ e.path }} <span class="muted">{{ e.proto }}</span></span></div>
                 <div><span>Status</span><span><span class="lbx-st" :class="statusCls(e.status)">{{ e.status }}</span> · {{ fmt(e.bytes) }} bytes · {{ e.ms != null ? e.ms + ' ms' : 'no time' }}</span></div>
                 <div><span>Answered by</span><span>{{ e.server_name }} <span class="mono muted" v-if="e.upstream !== '-'">{{ e.upstream }}</span><span v-else class="muted">— no server answered (nginx replied itself)</span></span></div>
                 <div><span>Visitor IP</span><span class="mono">{{ e.ip }}</span></div>
