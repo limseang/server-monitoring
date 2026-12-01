@@ -1254,6 +1254,11 @@ function projectInput(b) {
     if (!hp.startsWith('/') || /\s/.test(hp)) throw bad('Health check path must start with / (Laravel 11+ apps have /up)');
     out.health_path = hp;
   }
+  if (has('health_host')) {
+    const hh = str(b.health_host, 253).toLowerCase().replace(/^https?:\/\//, '').replace(/[/:].*$/, '');
+    if (hh && !RE.domain.test(hh)) throw bad('Health check host is not valid (example: api.example.com)');
+    out.health_host = hh || null;
+  }
   if (has('health_scheme')) out.health_scheme = b.health_scheme === 'http' ? 'http' : 'https';
   if (has('health_port')) out.health_port = b.health_port ? int(b.health_port, null, 1, 65535) : null;
   if (has('health_expect')) {
@@ -1343,7 +1348,7 @@ api.put('/projects/:id', (req, res) => {
   update('projects', p.id, row);
   audit(req, 'info', `Project ${row.name} settings saved`, { projectId: p.id });
   // Servers keep a copy of the deploy script / health settings for CI deploys: refresh it.
-  const keys = ['deploy_script', 'domain', 'health_path', 'health_scheme', 'health_port'];
+  const keys = ['deploy_script', 'domain', 'health_host', 'health_path', 'health_scheme', 'health_port'];
   if ((p.template || rootOf(p).ci_enabled) && keys.some((k) => row[k] !== undefined && String(row[k] ?? '') !== String(p[k] ?? ''))) {
     enqueue({ type: 'ci-servers', title: `Update deploy settings on the servers (${p.name})`, projectId: p.id, user: who(req) });
   }

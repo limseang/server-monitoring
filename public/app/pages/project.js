@@ -49,6 +49,7 @@ const ProjectSettings = {
       dns_records: [...p.dns_records],
       health_scheme: p.health_scheme,
       health_path: p.health_path,
+      health_host: p.health_host || '',
       health_port: p.health_port || '',
       health_expect: p.health_expect,
       health_keyword: p.health_keyword || '',
@@ -68,7 +69,7 @@ const ProjectSettings = {
     const groupNames = computed(() => [...new Set((store.overview?.projects || []).map((x) => x.group_name).filter(Boolean))].sort());
     const editDns = ref(!p.dns_records.length);
     const saving = ref(false);
-    const healthUrl = computed(() => `${f.health_scheme}://<server IP>${f.health_port ? `:${f.health_port}` : ''}${f.health_path || '/'}   Host: ${f.domain || '<server IP>'}`);
+    const healthUrl = computed(() => `${f.health_scheme}://<server IP>${f.health_port ? `:${f.health_port}` : ''}${f.health_path || '/'}   Host: ${f.health_host || f.domain || '<server IP>'}`);
     const checkEvery = computed(() => store.settings?.check_interval || 60);
     async function save() {
       saving.value = true;
@@ -120,6 +121,7 @@ const ProjectSettings = {
         <div class="field"><label>OK status codes</label><input v-model="f.health_expect" class="code" placeholder="200-399"></div>
         <div class="field"><label>Page must contain <span class="muted">(optional)</span></label><input v-model="f.health_keyword" placeholder="e.g. a word from your homepage"></div>
       </div>
+      <div class="field"><label>Host <span class="muted">(optional — empty = project domain)</span></label><input v-model="f.health_host" class="code" :placeholder="f.domain || 'api.example.com'"><span class="hint">Check another hostname on the same server, e.g. <code>api.example.com</code> with path <code>/up</code> when the main domain serves a front-end that is not on every server.</span></div>
       <div class="hint">Every {{ checkEvery }}s Switchboard calls <code>{{ healthUrl }}</code> on each server directly (bypassing Cloudflare), so you see each server's real health. TLS certificate errors are ignored (Cloudflare origin certificates are fine).</div>
     </div>
 

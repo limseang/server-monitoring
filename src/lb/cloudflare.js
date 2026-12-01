@@ -63,7 +63,7 @@ function monitorBody(project) {
     port: Number(project.health_port) || (https ? 443 : 80),
     expected_codes: cfExpectedCodes(project.health_expect),
     expected_body: project.health_keyword || '',
-    header: project.domain ? { Host: [project.domain] } : {},
+    header: project.health_host || project.domain ? { Host: [project.health_host || project.domain] } : {},
     allow_insecure: true,
     follow_redirects: false,
     interval: 60,

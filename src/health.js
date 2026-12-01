@@ -87,7 +87,7 @@ export function httpCheck({ ip, host, scheme = 'https', port, path = '/', expect
 export function probe(project, dep) {
   return httpCheck({
     ip: dep.server_ip,
-    host: project.domain || '',
+    host: project.health_host || project.domain || '',
     scheme: project.health_scheme,
     port: project.health_port || undefined,
     path: project.health_path || '/',

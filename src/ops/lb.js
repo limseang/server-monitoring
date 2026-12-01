@@ -232,10 +232,10 @@ export async function enableLb(ctx, projectId, opts) {
       const lb = getServer(project.lb_server_id);
       ctx.step(`Set up nginx on ${lb.name} as the load balancer`);
       await applyLb(ctx, projectId, { ensure: true });
-      ctx.step(`Test the load balancer: http://${lb.ip}${project.health_path || '/'} (Host: ${project.domain || lb.ip})`);
+      ctx.step(`Test the load balancer: http://${lb.ip}${project.health_path || '/'} (Host: ${project.health_host || project.domain || lb.ip})`);
       let r;
       for (let i = 0; i < 5; i++) {
-        r = await httpCheck({ ip: lb.ip, host: project.domain, scheme: 'http', port: 80, path: project.health_path || '/', expect: project.health_expect, keyword: project.health_keyword || '' });
+        r = await httpCheck({ ip: lb.ip, host: project.health_host || project.domain, scheme: 'http', port: 80, path: project.health_path || '/', expect: project.health_expect, keyword: project.health_keyword || '' });
         if (r.ok) break;
         await sleep(2000);
       }
