@@ -15,6 +15,7 @@ import { SshGuardDialog } from './sshguard.js';
 import { CopyProjectDialog } from './copydialog.js';
 import { LinkGithubDialog, CloneGuideDialog, ProjectGuideDialog } from './gitlink.js';
 import { ServerToolsNeeded } from './servertools.js';
+import { SwapEnvDialog, EnvBadge, ENVS, ENV_ORDER, envOf, servesProduction } from './serverenv.js';
 
 /* ======================================================================= SERVER */
 export const ServerDialog = {
@@ -37,6 +38,7 @@ export const ServerDialog = {
       ssh_password: '',
       docker_cmd: s?.docker_cmd || 'docker',
       notes: s?.notes || '',
+      env: s?.env || 'flex',
     });
     const authTypes = [
       ['key', 'Private key'],
@@ -75,7 +77,7 @@ export const ServerDialog = {
         saving.value = false;
       }
     }
-    return { f, s, authTypes, testing, saving, test, runTest, save, closeDialog };
+    return { f, s, authTypes, testing, saving, test, runTest, save, closeDialog, ENVS, ENV_ORDER };
   },
   template: `
   <modal :title="s ? 'Edit server' : 'Add a server'" size="lg" @close="closeDialog">
@@ -83,6 +85,10 @@ export const ServerDialog = {
       <div class="form-row">
         <div class="field"><label>Name</label><input v-model="f.name" placeholder="e.g. Server A (Vultr SG)"></div>
         <div class="field"><label>Public IPv4</label><input v-model="f.ip" placeholder="203.0.113.10" class="code"><span class="hint">Cloudflare A records will point to this IP</span></div>
+      </div>
+      <div v-if="!s" class="field"><label>What is this server for?</label>
+        <div><div class="seg"><button v-for="k in ENV_ORDER" :key="k" type="button" :class="{ on: f.env === k }" @click="f.env = k">{{ ENVS[k].label }}</button></div></div>
+        <span class="hint">{{ ENVS[f.env].text }} You can change it any time on the server page.</span>
       </div>
       <div class="form-row-3">
         <div class="field"><label>SSH user</label><input v-model="f.ssh_user" class="code"></div>
@@ -393,7 +399,7 @@ export const DeploymentDialog = {
 /* ======================================================================= SWITCH */
 export const SwitchDialog = {
   props: { project: Object, target: Number },
-  components: { Modal, HealthPill },
+  components: { Modal, HealthPill, EnvBadge },
   setup(props) {
     const p = props.project;
     const active = p.deployments.find((d) => d.is_active) || null;
@@ -410,8 +416,11 @@ export const SwitchDialog = {
       keepOldDown: true,
       purgeCache: !!p.purge_cache,
       force: false,
+      allowEnv: false,
     });
     const target = computed(() => p.deployments.find((d) => d.id === f.target));
+    // Live sites belong on Production or Flexible servers — a Staging/Development target needs a tick.
+    const envBlocked = computed(() => (p.env || 'production') === 'production' && !!target.value && !servesProduction(target.value.server_env));
     watch(() => f.target, () => { f.backupTarget = !target.value?.skip_backup; }, { immediate: true });
     const busy = ref(false);
     const steps = computed(() => {
@@ -446,26 +455,26 @@ export const SwitchDialog = {
         busy.value = false;
       }
     }
-    return { p, f, active, others, target, sourceOk, hasDb, hasFiles, steps, busy, submit, freshness, closeDialog, HEALTH };
+    return { p, f, active, others, target, envBlocked, sourceOk, hasDb, hasFiles, steps, busy, submit, freshness, closeDialog, HEALTH, envOf };
   },
   template: `
   <modal :title="'Switch traffic — ' + p.name" size="lg" @close="closeDialog">
     <div class="form">
       <div class="flow">
         <div class="flow-box"><div class="flow-label">Live now</div>
-          <template v-if="active"><div class="strong">{{ active.server_name }}</div><div class="small mono muted">{{ active.server_ip }}</div><health-pill :dep="active" class="small" /></template>
+          <template v-if="active"><div class="strong">{{ active.server_name }} <env-badge :env="active.server_env" /></div><div class="small mono muted">{{ active.server_ip }}</div><health-pill :dep="active" class="small" /></template>
           <div v-else class="muted">No active server</div>
         </div>
         <div class="flow-arrow">→</div>
         <div class="flow-box"><div class="flow-label">Switch to</div>
-          <template v-if="target"><div class="strong">{{ target.server_name }}</div><div class="small mono muted">{{ target.server_ip }}</div><health-pill :dep="target" class="small" /></template>
+          <template v-if="target"><div class="strong">{{ target.server_name }} <env-badge :env="target.server_env" /></div><div class="small mono muted">{{ target.server_ip }}</div><health-pill :dep="target" class="small" /></template>
         </div>
       </div>
 
       <div v-if="others.length > 1" class="target-list">
         <label v-for="d in others" :key="d.id" class="target" :class="{ on: f.target === d.id }">
           <input type="radio" :value="d.id" v-model="f.target">
-          <div class="grow"><div class="strong">{{ d.server_name }} <span class="muted mono small">{{ d.server_ip }}</span></div><div class="small" :class="freshness(d).cls">{{ freshness(d).text }}</div></div>
+          <div class="grow"><div class="strong">{{ d.server_name }} <env-badge :env="d.server_env" /> <span class="muted mono small">{{ d.server_ip }}</span></div><div class="small" :class="freshness(d).cls">{{ freshness(d).text }}</div></div>
           <health-pill :dep="d" />
         </label>
       </div>
@@ -490,13 +499,15 @@ export const SwitchDialog = {
 
       <div v-if="hasDb && !f.syncDb && target" class="alert alert-warn"><span class="alert-icon">⚠</span>
         <span>The database will <b>not</b> be copied. {{ target.server_name }} will serve its own data ({{ freshness(target).text.toLowerCase() }}). Anything saved on {{ active ? active.server_name : 'the old server' }} after that will be missing on {{ target.server_name }}.</span></div>
+      <div v-if="envBlocked" class="alert alert-warn"><span class="alert-icon">⚠</span><span><b>{{ target.server_name }} is a {{ envOf(target.server_env).label }} server.</b> Live sites belong on Production or Flexible servers.
+        <label class="check mt-8"><input type="checkbox" v-model="f.allowEnv"><span class="check-text"><b>Use it anyway</b><span class="hint">For example in an emergency. Auto-failover never picks this server on its own.</span></span></label></span></div>
       <div v-if="target && target.health === 'down' && !f.force" class="alert alert-warn"><span class="alert-icon">⚠</span><span>{{ target.server_name }} is failing health checks — the switch will stop before touching DNS unless it recovers.</span></div>
 
       <div><div class="label mb-8">What will happen</div><ol class="steps"><li v-for="s in steps" :key="s">{{ s }}</li></ol></div>
     </div>
     <template #footer>
       <button class="btn btn-ghost" @click="closeDialog">Cancel</button>
-      <button class="btn btn-primary" @click="submit" :disabled="busy || !target || !p.dns_records.length">Switch to {{ target ? target.server_name : '…' }}</button>
+      <button class="btn btn-primary" @click="submit" :disabled="busy || !target || !p.dns_records.length || (envBlocked && !f.allowEnv)">Switch to {{ target ? target.server_name : '…' }}</button>
     </template>
   </modal>`,
 };
@@ -937,6 +948,7 @@ export const DIALOGS = {
   'project-guide': ProjectGuideDialog,
   'connect-project': ConnectProjectDialog,
   switch: SwitchDialog,
+  'server-env-swap': SwapEnvDialog,
   sync: SyncDialog,
   clone: CloneDialog,
   'project-copy': CopyProjectDialog,

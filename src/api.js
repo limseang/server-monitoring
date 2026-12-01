@@ -20,6 +20,10 @@ import {
   deploymentsOf,
   deploymentsOnServer,
   serverPublic,
+  SERVER_ENVS,
+  envLabel,
+  envMismatch,
+  servesProduction,
   deploymentPublic,
   projectPublic,
   parseJSON,
@@ -60,7 +64,7 @@ import { templateProjectRow } from './ops/provision.js';
 import * as nginxSites from './ops/nginxsites.js';
 import './ops/proxy.js';
 import { parseHosts, cleanSiteFolder, findFoldersScript, parseFolders } from './ops/proxycheck.js';
-import { POWER, serverRoles, listUsers, changePassword, USER_RE, scanPorts, listFolders, makeFolder, cleanFolder } from './ops/serverctl.js';
+import { POWER, serverRoles, productionGuard, envImpact, listUsers, changePassword, USER_RE, scanPorts, listFolders, makeFolder, cleanFolder } from './ops/serverctl.js';
 import { trafficSummary, trafficNow, logSources, readLog, collectTraffic } from './ops/traffic.js';
 import { usageSummary } from './ops/usage.js';
 import { watchServer, tailLog } from './live.js';
@@ -428,6 +432,8 @@ function serverInput(b, existing) {
     private_ip: privateIp || null,
     notes: str(b.notes, 2000) || null,
   };
+  // Environment is set when the server is added; later changes go through PUT /servers/:id/env (shows what is affected).
+  if (!existing) row.env = SERVER_ENVS[b.env] ? b.env : 'flex';
   const key = typeof b.ssh_key === 'string' ? b.ssh_key.trim() : '';
   if (key) {
     if (!/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(key)) throw bad('That is not a private key — it should start with -----BEGIN … PRIVATE KEY-----');
@@ -524,6 +530,54 @@ api.delete('/servers/:id', (req, res) => {
   bus.emit('state', {});
   res.json({ ok: true });
 });
+
+/** Change what a server is for. Without `confirm`, returns what would be affected so the dashboard can ask first. */
+api.put('/servers/:id/env', (req, res) => {
+  const s = mustServer(req.params.id);
+  const env = str(req.body.env);
+  if (!SERVER_ENVS[env]) throw bad('Pick Production, Staging, Development or Flexible');
+  if (env === s.env) return res.json({ ok: true, server: serverPublic(s) });
+  const impact = envImpact(s.id, env);
+  if (impact.length && !bool(req.body.confirm)) return res.json({ ok: false, needs_confirm: true, impact });
+  update('servers', s.id, { env });
+  audit(req, env === 'production' || s.env === 'production' ? 'warn' : 'info', `${s.name}: environment ${envLabel(s.env)} → ${envLabel(env)}`, { serverId: s.id });
+  bus.emit('state', { serverId: s.id });
+  res.json({ ok: true, server: serverPublic(getServer(s.id)) });
+});
+
+/**
+ * Swap the environments of two servers (e.g. staging A becomes production, production B becomes staging).
+ * Only the labels change — traffic is not moved. The answer lists the production projects that are still
+ * live on the server that is no longer production, so the dashboard can offer to switch them.
+ */
+api.post('/servers/swap-env', (req, res) => {
+  const a = mustServer(req.body.a);
+  const b = mustServer(req.body.b);
+  if (a.id === b.id) throw bad('Pick two different servers');
+  if (a.env === b.env) throw bad(`${a.name} and ${b.name} are both ${envLabel(a.env)} — nothing to swap`);
+  const impact = [...envImpact(a.id, b.env).map((x) => `${a.name}: ${x}`), ...envImpact(b.id, a.env).map((x) => `${b.name}: ${x}`)];
+  if (impact.length && !bool(req.body.confirm)) return res.json({ ok: false, needs_confirm: true, impact });
+  tx(() => {
+    update('servers', a.id, { env: b.env });
+    update('servers', b.id, { env: a.env });
+  });
+  audit(req, 'warn', `Environments swapped: ${a.name} is now ${envLabel(b.env)}, ${b.name} is now ${envLabel(a.env)}`, { serverId: a.id });
+  bus.emit('state', {});
+  res.json({ ok: true, to_switch: liveOnTestServers([a.id, b.id]) });
+});
+
+/** Production projects whose live server (one of these) is now Staging/Development, with where they could go instead. */
+function liveOnTestServers(serverIds) {
+  const out = [];
+  for (const p of all("SELECT * FROM projects WHERE COALESCE(env, 'production') = 'production' AND active_deployment_id IS NOT NULL")) {
+    const deps = deploymentsOf(p.id);
+    const live = deps.find((d) => d.id === p.active_deployment_id);
+    if (!live || !serverIds.includes(live.server_id) || servesProduction(live.server_env)) continue;
+    const to = deps.find((d) => d.id !== live.id && servesProduction(d.server_env));
+    out.push({ project_id: p.id, project_name: p.name, from: live.server_name, to_deployment: to?.id || null, to: to?.server_name || null });
+  }
+  return out;
+}
 
 api.post('/servers/:id/refresh', async (req, res) => {
   const s = mustServer(req.params.id);
@@ -1004,6 +1058,7 @@ api.post('/servers/:id/reinstall', (req, res) => {
   if (str(req.body?.confirm) !== s.name) throw bad(`Type "${s.name}" to confirm`);
   const roles = serverRoles(s.id);
   if (roles.length) throw bad(`${s.name} is the ${roles.join(', ')}. Move that to another server first.`);
+  if (productionGuard(s)) throw bad(productionGuard(s));
   if (serverBusy(s.id) || cloneBusy(s.id) || resetBusy(s.id)) throw bad('A clone, OS upgrade, reset or reinstall involving this server is already running');
   const opts = reinstallOptions(req.body);
   const job = enqueue({ type: 'server-reinstall', title: `Reinstall ${s.name} with ${REINSTALL_OS[opts.os].label} (erase disk)`, serverId: s.id, params: { server: s.id, ...opts }, user: who(req) });
@@ -1025,6 +1080,7 @@ api.post('/servers/:id/reset', (req, res) => {
   if (str(req.body?.confirm) !== s.name) throw bad(`Type "${s.name}" to confirm`);
   const roles = serverRoles(s.id);
   if (roles.length) throw bad(`${s.name} is the ${roles.join(', ')}. Move that to another server first.`);
+  if (productionGuard(s)) throw bad(productionGuard(s));
   if (serverBusy(s.id) || cloneBusy(s.id) || resetBusy(s.id)) throw bad('A clone, OS upgrade or reset involving this server is already running');
   const job = enqueue({ type: 'server-reset', title: `Reset ${s.name} (delete everything)`, serverId: s.id, params: { server: s.id, ...resetOptions(req.body) }, user: who(req) });
   audit(req, 'warn', `Reset of ${s.name} (${s.ip}) started — all containers, volumes and apps will be deleted`, { serverId: s.id, jobId: job.id });
@@ -1627,6 +1683,8 @@ api.post('/projects/:id/switch', (req, res) => {
   const p = mustProject(req.params.id);
   const target = mustDep(p, req.body.target);
   if (target.id === p.active_deployment_id) throw bad(`${target.server_name} is already the active server`);
+  const envProblem = envMismatch(p, target.server_name, target.server_env);
+  if (envProblem && (p.env || 'production') === 'production' && !bool(req.body.allowEnv)) throw bad(`${envProblem} Tick "Use it anyway" to switch there (e.g. in an emergency).`);
   if (!isLb(p)) {
     const problem = dnsTargetProblem(p, target);
     if (problem) throw bad(problem);

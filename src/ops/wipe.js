@@ -31,7 +31,7 @@ import { removeBackupFiles } from './backupstore.js';
 import { scanServer, buildStacks, rootDocker } from './clone.js';
 import { detectHostApps, appFolders, PM2RUN } from './hostapps.js';
 import { sharedDbDep } from './dbserver.js';
-import { serverRoles } from './serverctl.js';
+import { serverRoles, productionGuard } from './serverctl.js';
 import { RUNNER_USER } from './ci.js';
 import { HELPER } from './stack.js';
 import { reloadSchedules, collectMetrics } from '../monitor.js';
@@ -398,6 +398,7 @@ async function makeResetPlan(ctx, conn, server, opts) {
   if (sb.self.length) problems.push(`This Switchboard dashboard runs on this server (container ${sb.self.join(', ')}). Resetting it would delete the dashboard itself.`);
   const warnings = sb.others.length ? [`Another Switchboard runs here (container ${sb.others.join(', ')}) — it is deleted too, with its data. This dashboard is not affected.`] : [];
   for (const r of serverRoles(server.id)) problems.push(`${server.name} is the ${r}. Move that to another server first.`);
+  if (productionGuard(server)) problems.push(productionGuard(server));
 
   const kept = [];
   const folders = new Set();

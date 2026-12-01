@@ -12,7 +12,7 @@ export function parseJSON(s, fallback = null) {
 export const getServer = (id) => get('SELECT * FROM servers WHERE id = ?', id);
 export const getProject = (id) => get('SELECT * FROM projects WHERE id = ?', id);
 
-const DEP_SQL = `SELECT d.*, s.name AS server_name, s.ip AS server_ip, s.ipv6 AS server_ipv6, s.private_ip AS server_private_ip, s.status AS server_status
+const DEP_SQL = `SELECT d.*, s.name AS server_name, s.ip AS server_ip, s.ipv6 AS server_ipv6, s.private_ip AS server_private_ip, s.status AS server_status, s.env AS server_env
   FROM deployments d JOIN servers s ON s.id = d.server_id`;
 
 export const deploymentsOf = (projectId) => all(`${DEP_SQL} WHERE d.project_id = ? ORDER BY d.priority, d.id`, projectId);
@@ -60,4 +60,29 @@ export function projectPublic(p) {
     db_access: parseJSON(p.db_access, null),
     proxy: parseJSON(p.proxy, null),
   };
+}
+
+/* ------------------------------------------------------------------ server environments */
+export const SERVER_ENVS = {
+  production: 'Production',
+  staging: 'Staging',
+  development: 'Development',
+  flex: 'Flexible',
+};
+export const envLabel = (env) => SERVER_ENVS[env] || SERVER_ENVS.flex;
+const isTestEnv = (env) => env === 'staging' || env === 'development';
+
+/** Can a production project's live traffic go to a server of this environment (switch / auto-failover)? */
+export const servesProduction = (serverEnv) => !isTestEnv(serverEnv);
+
+/**
+ * Does this project belong on a server of this environment? Returns a warning or null.
+ * Production project → production or flexible servers only. Staging/preview copy → keep it off production servers.
+ */
+export function envMismatch(project, serverName, serverEnv) {
+  if (!project) return null;
+  const prod = (project.env || 'production') === 'production';
+  if (prod && !servesProduction(serverEnv)) return `${serverName} is a ${envLabel(serverEnv)} server — it is not meant to serve the live ${project.name} site.`;
+  if (!prod && serverEnv === 'production') return `${serverName} is a Production server — keep ${project.env} copies like ${project.name} off it.`;
+  return null;
 }

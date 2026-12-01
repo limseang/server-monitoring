@@ -27,6 +27,29 @@ export function serverRoles(serverId) {
   return roles;
 }
 
+/** Reset / reinstall refuse a server marked Production, even with no live project on it right now. */
+export function productionGuard(server) {
+  return server?.env === 'production' ? `${server.name} is marked as a Production server. Change its environment (server page → Environment) first if you really want to wipe it.` : null;
+}
+
+/* ------------------------------------------------------------------ server environments */
+/**
+ * What changes when a server gets another environment — shown before the change is saved.
+ * Returns plain sentences; empty when nothing is affected.
+ */
+export function envImpact(serverId, env) {
+  const out = [];
+  const testEnv = env === 'staging' || env === 'development';
+  const label = { production: 'Production', staging: 'Staging', development: 'Development', flex: 'Flexible' }[env];
+  for (const p of all('SELECT p.*, (p.active_deployment_id = d.id) AS live FROM projects p JOIN deployments d ON d.project_id = p.id WHERE d.server_id = ?', serverId)) {
+    const prod = (p.env || 'production') === 'production';
+    if (prod && testEnv && p.live) out.push(`${p.name} is LIVE here. It keeps running, but auto-failover won't come back to a ${label} server — switch it to a production server soon.`);
+    else if (prod && testEnv && p.auto_failover) out.push(`${p.name} won't auto-fail over to this server any more (it is a standby here).`);
+    else if (!prod && env === 'production') out.push(`${p.name} is a ${p.env} copy on this server — it will show a warning on a Production server.`);
+  }
+  return out;
+}
+
 /* ------------------------------------------------------------------ power */
 export const POWER = {
   reboot: { label: 'Restart', cmd: 'systemctl reboot || reboot', back: true },

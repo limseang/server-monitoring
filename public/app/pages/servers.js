@@ -9,12 +9,21 @@ import { useLive, LivePill, useTween } from '../live.js';
 import { ServerCard } from './overview.js';
 import { BillingCard } from '../billing.js';
 import { ToolsTab, needNames } from '../servertools.js';
+import { EnvBadge, EnvPicker, ENVS, ENV_ORDER } from '../serverenv.js';
 
 export const ServersPage = {
   components: { ServerCard },
   setup() {
     const servers = computed(() => store.overview?.servers);
-    return { servers, add: () => openDialog('server') };
+    // Filter by environment; "all" shows one section per environment.
+    const envFilter = ref('all');
+    const count = (k) => (servers.value || []).filter((s) => (s.env || 'flex') === k).length;
+    const sections = computed(() =>
+      ENV_ORDER.filter((k) => envFilter.value === 'all' || envFilter.value === k)
+        .map((k) => ({ key: k, ...ENVS[k], servers: (servers.value || []).filter((s) => (s.env || 'flex') === k) }))
+        .filter((x) => x.servers.length || envFilter.value === x.key),
+    );
+    return { servers, envFilter, count, sections, ENVS, ENV_ORDER, add: () => openDialog('server') };
   },
   template: `
   <div>
@@ -24,13 +33,23 @@ export const ServersPage = {
     </div>
     <div v-if="!servers" class="muted">Loading…</div>
     <div v-else-if="!servers.length" class="empty-card"><div class="empty-title">No servers yet</div><p class="muted">Add a server with its public IP and SSH login. Switchboard only needs SSH and Docker — nothing gets installed on it.</p><button class="admin-only btn btn-primary" @click="add">+ Add server</button></div>
-    <div v-else class="grid grid-servers"><server-card v-for="s in servers" :key="s.id" :server="s" /></div>
+    <template v-else>
+      <div class="seg mb-12">
+        <button :class="{ on: envFilter === 'all' }" @click="envFilter = 'all'">All <span class="muted">{{ servers.length }}</span></button>
+        <button v-for="k in ENV_ORDER" :key="k" :class="{ on: envFilter === k }" @click="envFilter = k">{{ ENVS[k].label }} <span class="muted">{{ count(k) }}</span></button>
+      </div>
+      <section v-for="sec in sections" :key="sec.key" class="env-section">
+        <div class="env-section-head"><span class="badge env-badge" :class="sec.cls">{{ sec.short }}</span><b>{{ sec.label }}</b><span class="small muted">{{ sec.text }}</span></div>
+        <div v-if="sec.servers.length" class="grid grid-servers"><server-card v-for="s in sec.servers" :key="s.id" :server="s" /></div>
+        <div v-else class="small muted">No {{ sec.label.toLowerCase() }} servers. Open a server and pick its environment.</div>
+      </section>
+    </template>
   </div>`,
 };
 
 export const ServerPage = {
   props: { id: Number },
-  components: { LivePill, BillingCard, MeterBar, MenuBtn, JobsTable, Ago, HealthPill, PortsTab, PowerTab, NginxTab, TrafficTab, LogsTab, UsageTab, ToolsTab },
+  components: { EnvBadge, EnvPicker, LivePill, BillingCard, MeterBar, MenuBtn, JobsTable, Ago, HealthPill, PortsTab, PowerTab, NginxTab, TrafficTab, LogsTab, UsageTab, ToolsTab },
   setup(props) {
     const s = ref(null);
     const tab = ref('overview');
@@ -218,7 +237,7 @@ export const ServerPage = {
     const password = () => openDialog('password', { server: s.value });
     const connectDomain = () => openDialog('domain', { server: s.value });
     const running = computed(() => (m.value?.containers || []).filter((c) => c.state === 'running').length);
-    return { connectProject, newApp, installFor, needNames, twCpu, twMem, twDisk, pctText, meters, liveM, tab, cleanup, protectSsh, power, password, connectDomain, running, nodeText, apps, appsLoading, loadApps, hasApps, appLogs, appAction, pm2Badge, s, notFound, jobs, m, containers, filter, refreshing, refresh, edit, command, clone, copyProject, osUpgrade, logs, action, resetKey, remove, reset, reinstall, stateBadge, bytes, uptimeStr, fmtDate };
+    return { load, connectProject, newApp, installFor, needNames, twCpu, twMem, twDisk, pctText, meters, liveM, tab, cleanup, protectSsh, power, password, connectDomain, running, nodeText, apps, appsLoading, loadApps, hasApps, appLogs, appAction, pm2Badge, s, notFound, jobs, m, containers, filter, refreshing, refresh, edit, command, clone, copyProject, osUpgrade, logs, action, resetKey, remove, reset, reinstall, stateBadge, bytes, uptimeStr, fmtDate };
   },
   template: `
   <div v-if="notFound" class="empty-card"><div class="empty-title">Server not found</div><a href="#/servers">Back to servers</a></div>
@@ -227,7 +246,7 @@ export const ServerPage = {
     <div class="hero">
       <div class="hero-main">
         <div class="crumbs"><a href="#/servers">Servers</a> / {{ s.name }}</div>
-        <h1 class="row gap-12"><span class="status-ring" :class="s.status === 'up' ? 'up' : s.status === 'down' ? 'down' : ''"></span>{{ s.name }}</h1>
+        <h1 class="row gap-12"><span class="status-ring" :class="s.status === 'up' ? 'up' : s.status === 'down' ? 'down' : ''"></span>{{ s.name }}<env-badge :env="s.env" long /></h1>
         <div class="hero-meta">
           <span class="chip-meta"><icon name="globe" :size="13" />{{ s.ip }}</span>
           <span class="chip-meta mono"><icon name="terminal" :size="13" />{{ s.ssh_user }}@{{ s.ssh_host || s.ip }}:{{ s.ssh_port }}</span>
@@ -242,6 +261,7 @@ export const ServerPage = {
         <button class="btn" @click="refresh" :disabled="refreshing"><span v-if="refreshing" class="spinner"></span><icon v-else name="refresh" />Refresh</button>
         <button class="admin-only btn" @click="command"><icon name="terminal" />Command</button>
         <button class="admin-only btn btn-primary" @click="connectDomain"><icon name="plug" />Connect domain</button>
+        <menu-btn label="Environment ▾" class="admin-only"><env-picker :server="s" @changed="load" /></menu-btn>
         <menu-btn label="Power ▾" class="admin-only">
           <button class="menu-item" @click="power('reboot')">Restart</button>
           <button class="menu-item" @click="power('force-reboot')">Force restart</button>
