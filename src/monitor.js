@@ -64,6 +64,7 @@ const noStandbyAlerted = new Set();
  * nginx upstream so visitors only reach healthy servers. Cloudflare does this by itself.
  * Also checks the load balancer server itself (it's a single point of failure).
  */
+const confUpgradeAt = new Map(); // projectId → when the newer nginx config was last queued
 async function evaluateLb(project) {
   if (project.lb_provider !== 'own') return;
   const deps = deploymentsOf(project.id);
@@ -71,8 +72,12 @@ async function evaluateLb(project) {
   const ctx = { projectId: project.id, link: `#/projects/${project.id}` };
   const sig = rotationSig(project, deps);
   if (rt.applied_sig && !rt.applied_sig.startsWith(CONF_TAG) && !hasActiveJob(project.id)) {
-    // Made by an older Switchboard: write the newer nginx config once (same servers, nothing to alert about).
-    enqueue({ type: 'lb-apply', title: `Update load balancer config (${project.name})`, projectId: project.id, user: 'auto' });
+    // Made by an older Switchboard: write the newer nginx config (same servers, nothing to alert about).
+    // At most once an hour, so an unreachable LB server doesn't get a failing job every check.
+    if (Date.now() - (confUpgradeAt.get(project.id) || 0) >= 3600e3) {
+      confUpgradeAt.set(project.id, Date.now());
+      enqueue({ type: 'lb-apply', title: `Update load balancer config (${project.name})`, projectId: project.id, user: 'auto' });
+    }
   } else if (rt.applied_sig && sig !== rt.applied_sig && !hasActiveJob(project.id)) {
     const on = new Set(inRotation(deps).map((d) => d.id));
     const out = deps.filter((d) => d.lb_state === 'active' && !on.has(d.id)).map((d) => d.server_name);
