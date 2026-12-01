@@ -430,6 +430,10 @@ const MIGRATIONS = [
   `
   ALTER TABLE servers ADD COLUMN tools TEXT;
   `,
+  // v21: health check host — check another hostname than the project domain (e.g. api.example.com/up when example.com/ is a front-end)
+  `
+  ALTER TABLE projects ADD COLUMN health_host TEXT;
+  `,
 ];
 
 const current = db.prepare('PRAGMA user_version').get().user_version;

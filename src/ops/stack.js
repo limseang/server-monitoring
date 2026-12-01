@@ -353,7 +353,7 @@ fi`);
 function healthTarget(project) {
   const scheme = project.health_scheme === 'http' ? 'http' : 'https';
   const port = project.health_port ? `:${project.health_port}` : '';
-  return { url: `${scheme}://127.0.0.1${port}${project.health_path || '/'}`, host: project.domain || '' };
+  return { url: `${scheme}://127.0.0.1${port}${project.health_path || '/'}`, host: project.health_host || project.domain || '' };
 }
 
 export const projectHosts = (project) => {
