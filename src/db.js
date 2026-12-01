@@ -434,6 +434,11 @@ const MIGRATIONS = [
   `
   ALTER TABLE projects ADD COLUMN health_host TEXT;
   `,
+  // v22: what a server is for — production / staging / development, or flex (can be switched to anything).
+  //      Production projects never auto-fail over to a staging/development server; production servers can't be reset or reinstalled.
+  `
+  ALTER TABLE servers ADD COLUMN env TEXT NOT NULL DEFAULT 'flex';
+  `,
 ];
 
 const current = db.prepare('PRAGMA user_version').get().user_version;

@@ -1,4 +1,5 @@
 import { computed } from '/vendor/vue.js';
+import { EnvBadge } from '../serverenv.js';
 import { store, openDialog, bytes, uptimeStr, freshness, HEALTH, ago, tick } from '../lib.js';
 import { UptimeBar, MeterBar, JobsTable, HealthPill } from '../components.js';
 import { ServerMap } from '../servermap.js';
@@ -68,7 +69,7 @@ export const ProjectCard = {
 
 export const ServerCard = {
   props: { server: Object },
-  components: { MeterBar, DueBadge },
+  components: { MeterBar, DueBadge, EnvBadge },
   setup(props) {
     const m = computed(() => props.server.metrics);
     const running = computed(() => (m.value?.containers || []).filter((c) => c.state === 'running').length);
@@ -79,7 +80,7 @@ export const ServerCard = {
   template: `
   <a class="card server-card" :class="{ 'server-card-git': ci && ci.phase === 'deploy' }" :href="'#/servers/' + server.id">
     <div class="row between gap-8">
-      <div class="row gap-8" style="min-width:0"><span class="dot" :class="'dot-' + status"></span><b class="ellipsis">{{ server.name }}</b><span v-if="m && m.busy" class="badge badge-red" title="CPU or memory has been high for a while">BUSY</span><span v-if="ci" class="badge badge-git" :class="'git-' + ci.phase" :title="ci.project + ': ' + ci.step">{{ ci.phase === 'deploy' ? 'DEPLOYING' : 'CODE WAITS' }}</span><due-badge v-if="server.billing && server.billing.days_left !== null && server.billing.days_left <= 7" :billing="server.billing" /></div>
+      <div class="row gap-8" style="min-width:0"><span class="dot" :class="'dot-' + status"></span><b class="ellipsis">{{ server.name }}</b><env-badge :env="server.env" /><span v-if="m && m.busy" class="badge badge-red" title="CPU or memory has been high for a while">BUSY</span><span v-if="ci" class="badge badge-git" :class="'git-' + ci.phase" :title="ci.project + ': ' + ci.step">{{ ci.phase === 'deploy' ? 'DEPLOYING' : 'CODE WAITS' }}</span><due-badge v-if="server.billing && server.billing.days_left !== null && server.billing.days_left <= 7" :billing="server.billing" /></div>
       <span class="muted mono small">{{ server.ip }}</span>
     </div>
     <template v-if="m">

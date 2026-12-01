@@ -24,7 +24,7 @@ import { connect, exec, loginPublicKey, loginPassword } from '../ssh.js';
 import { fmtBytes, sleep, isPrivateAddress } from '../util.js';
 import { connectTo, runRemote, asRoot, shq } from './remote.js';
 import { scanServer, ensureDocker } from './clone.js';
-import { serverRoles } from './serverctl.js';
+import { serverRoles, productionGuard } from './serverctl.js';
 import { inspectAll, switchboardContainers, removeRunners } from './wipe.js';
 import { collectMetrics } from '../monitor.js';
 
@@ -92,6 +92,7 @@ echo @@end; true`,
   const problems = [];
   const warnings = [];
   for (const role of serverRoles(server.id)) problems.push(`${server.name} is the ${role}. Move that to another server first.`);
+  if (productionGuard(server)) problems.push(productionGuard(server));
   const sb = switchboardContainers(await inspectAll(ctx, conn, server));
   if (sb.self.length) problems.push(`This Switchboard dashboard runs on this server (container ${sb.self.join(', ')}). Reinstalling it would delete the dashboard itself.`);
   if (sb.others.length) warnings.push(`Another Switchboard runs here (container ${sb.others.join(', ')}) — it is erased too, with its data. This dashboard is not affected.`);

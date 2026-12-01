@@ -11,6 +11,7 @@ import { ProxyTab } from '../proxy.js';
 import { GitLinkBanner, ReadyBanner } from '../gitlink.js';
 import { ToolCheckBanner } from '../servertools.js';
 import { FRONTEND_SCRIPT, PM2_SCRIPT } from '../deploypresets.js';
+import { EnvBadge, envOf, servesProduction } from '../serverenv.js';
 
 const BACKUP_PRESETS = [
   ['Daily 3:00', '0 3 * * *'],
@@ -177,7 +178,7 @@ const ProjectSettings = {
 /* ------------------------------------------------------------------ page */
 export default {
   props: { id: Number, tab: String },
-  components: { UptimeBar, HealthPill, MenuBtn, JobsTable, EventsList, Ago, ProjectSettings, TrafficTab, CicdTab, DbAccessTab, StatusHero, ProxyTab, GitLinkBanner, ReadyBanner, ToolCheckBanner },
+  components: { EnvBadge, UptimeBar, HealthPill, MenuBtn, JobsTable, EventsList, Ago, ProjectSettings, TrafficTab, CicdTab, DbAccessTab, StatusHero, ProxyTab, GitLinkBanner, ReadyBanner, ToolCheckBanner },
   setup(props) {
     const p = ref(null);
     const notFound = ref(false);
@@ -233,6 +234,13 @@ export default {
     const dbLabel = (d) => (p.value?.db_server_id ? 'Shared database server' : d.db_type === 'none' ? 'None' : `${d.db_type === 'postgres' ? 'PostgreSQL' : 'MySQL'} · ${d.db_name || '(from env)'} @ ${d.db_container}`);
 
     const openSwitch = (d) => openDialog('switch', { project: p.value, target: d?.id });
+    // A live production site on a Staging/Development server, or a staging copy on a Production server.
+    const envWarn = (d) => {
+      const prod = (p.value?.env || 'production') === 'production';
+      if (prod && d.is_active && !servesProduction(d.server_env)) return `Live on a ${envOf(d.server_env).label} server — switch to a Production server when you can`;
+      if (!prod && d.server_env === 'production') return `This ${p.value.env} copy runs on a Production server`;
+      return '';
+    };
     const openSync = (source, target) => openDialog('sync', { project: p.value, source: source?.id, target: target?.id });
     const addDep = () => (p.value.available_servers.length ? openDialog('deployment', { project: p.value }) : (toast('All servers are already in this project — add a new server first', 'warn'), openDialog('server')));
     const editDep = (d) => openDialog('deployment', { project: p.value, dep: d });
@@ -340,7 +348,7 @@ export default {
       return { branch, commit: g.commit, text: `newest unknown${edits}`, cls: 'muted', title };
     }
 
-    return {
+    return { envWarn,
       openDialog,
       store, isPrivateIp, privateOk, p, notFound, tab, backups, jobs, events, busy, active, staleHours, dns, dnsRows, ssl, dbLabel, freshness, fmtDate, bytes, HEALTH,
       openTab, load, openSwitch, openSync, addDep, editDep, openCommand, checkNow, refreshDns, fixDns, adopt, toggleMaint, backup, backupLive,
@@ -404,7 +412,7 @@ export default {
       <div v-for="d in p.deployments" :key="d.id" class="card dep-card" :class="{ 'dep-live': d.is_active }">
         <div class="dep-head">
           <div style="min-width:0">
-            <div class="row gap-8 wrap"><a class="dep-name strong" :href="'#/servers/' + d.server_id" title="Open this server's page" style="color:inherit">{{ d.server_name }}</a>
+            <div class="row gap-8 wrap"><a class="dep-name strong" :href="'#/servers/' + d.server_id" title="Open this server's page" style="color:inherit">{{ d.server_name }}</a><env-badge :env="d.server_env" /><span v-if="envWarn(d)" class="badge badge-amber" :title="envWarn(d)">wrong environment</span>
               <span v-if="lb" class="badge" :class="LB_BADGE[d.lb_state][0]">{{ LB_BADGE[d.lb_state][1] }}</span>
               <template v-else><span v-if="d.is_active" class="badge badge-green badge-live">LIVE</span><span v-else class="badge badge-gray">Standby</span><help-tip :term="d.is_active ? 'live' : 'standby'" /></template>
               <span v-if="d.maintenance" class="badge badge-blue">Maintenance</span></div>

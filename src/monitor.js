@@ -9,7 +9,7 @@ import { alert, logEvent } from './events.js';
 import { enqueue, hasActiveJob } from './jobs.js';
 import { connect, exec } from './ssh.js';
 import { probe, certCheck } from './health.js';
-import { deploymentsOf, deploymentsOnServer, getDeployment, getProject, parseJSON } from './models.js';
+import { deploymentsOf, deploymentsOnServer, getDeployment, getProject, parseJSON, servesProduction, envLabel } from './models.js';
 import { refreshDnsState, dnsTargetProblem } from './ops/dns.js';
 import { dockerBin } from './ops/remote.js';
 import { isLb, lbRuntime, rotationSig, saveRuntime } from './ops/lb.js';
@@ -107,10 +107,15 @@ function evaluateFailover(projectId) {
   const candidates = deps
     .filter((d) => d.id !== active.id && d.server_status !== 'down' && (d.health === 'up' || (d.health === 'maintenance' && d.maintenance)) && !dnsTargetProblem(project, d))
     .sort((a, b) => rank(a) - rank(b) || a.priority - b.priority || a.id - b.id);
+  // A production site never fails over to a server marked Staging or Development on its own.
+  const prodProject = (project.env || 'production') === 'production';
+  const skipped = prodProject ? candidates.filter((d) => !servesProduction(d.server_env)) : [];
+  if (skipped.length) candidates.splice(0, candidates.length, ...candidates.filter((d) => !skipped.includes(d)));
   if (!candidates.length) {
     if (!noStandbyAlerted.has(projectId)) {
       noStandbyAlerted.add(projectId);
-      alert('error', `${project.name}: active server ${active.server_name} is DOWN and there is no healthy standby to fail over to!`, {
+      const why = skipped.length ? ` (${skipped.map((d) => `${d.server_name} is ${envLabel(d.server_env)}`).join(', ')} — switch there by hand if you want, or mark it Production/Flexible)` : '';
+      alert('error', `${project.name}: active server ${active.server_name} is DOWN and there is no healthy standby to fail over to!${why}`, {
         projectId,
         link: `#/projects/${projectId}`,
       });
