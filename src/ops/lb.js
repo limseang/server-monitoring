@@ -32,8 +32,10 @@ export function saveRuntime(projectId, patch) {
 export function rotationSig(project, members) {
   if (project.lb_provider === 'cloudflare') return members.map((m) => `${m.id}:${m.lb_state}:${m.lb_weight}`).join(',');
   const on = new Set(inRotation(members).map((m) => m.id));
-  return members.map((m) => `${m.id}:${on.has(m.id) ? 'on' : 'down'}:${m.lb_weight}`).join(',');
+  return `${CONF_TAG}${members.map((m) => `${m.id}:${on.has(m.id) ? 'on' : 'down'}:${m.lb_weight}`).join(',')}`;
 }
+/** Bump when the nginx config gains something every LB should get (v2: its own access log) — the monitor re-applies once. */
+export const CONF_TAG = 'v2|';
 
 /** The LB server as a "deployment-like" object, for pointing DNS at it. */
 const lbAsTarget = (s) => ({ server_name: `${s.name} (load balancer)`, server_ip: s.ip, server_ipv6: s.ipv6 });

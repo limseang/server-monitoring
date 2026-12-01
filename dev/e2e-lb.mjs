@@ -182,6 +182,26 @@ await step('Add server: clone vps-src onto blank vps-new and put it in the pool'
   check(on('vps-new', 'cat /srv/shop/.env').includes(`DB_HOST=${IP.db}`), 'vps-new uses the shared database');
 });
 
+await step('Load balancer traffic: this project only, split by server', async () => {
+  const log = '/var/log/nginx/switchboard-lb-shop.access.log';
+  const count = (t) => Object.fromEntries([['total', t.total.req], ...t.servers.map((s) => [s.server_name, s.req])]);
+  const t0 = count(await api('GET', `/projects/${project.id}/lb/traffic?collect=1`)); // earlier steps' requests
+  check(onOk('vps-lb', `test -f ${log}`), 'nginx writes the LB log of this project');
+  // Another site on the same server must not be counted.
+  on('vps-lb', "printf 'server { listen 80; server_name other.test; location / { return 200 other; } }\\n' > /etc/nginx/conf.d/other-site.conf && nginx -s reload");
+  await sleep(500);
+  for (let i = 0; i < 30; i++) viaLb();
+  for (let i = 0; i < 7; i++) viaLb('other.test');
+  check(/ up=172\.30\.0\.2[12]:8080$/.test(on('vps-lb', `tail -n 1 ${log}`)), 'log line says which server answered');
+  const t = await api('GET', `/projects/${project.id}/lb/traffic?collect=1`);
+  const c = count(t);
+  const d = (k) => (c[k] || 0) - (t0[k] || 0);
+  check(t.provider === 'own' && d('total') === 30, `30 LB requests counted, other site's 7 left out (${d('total')})`);
+  check(d('vps-src') > 0 && d('vps-new') > 0 && d('vps-src') + d('vps-new') === 30, `split by server: vps-src ${d('vps-src')}, vps-new ${d('vps-new')}`);
+  check(t.rpm_now > 0 && t.err_now === 0 && t.series.some((b) => b.req), `requests/min now ${t.rpm_now}, ${t.err_now}% errors, chart has data`);
+  on('vps-lb', 'rm -f /etc/nginx/conf.d/other-site.conf && nginx -s reload');
+});
+
 await step('Switch to vps-new with NO downtime (requests keep running during the switch)', async () => {
   on('vps-lb', 'rm -f /tmp/codes; touch /tmp/run');
   sh(`docker exec -d vps-lb sh -c ${JSON.stringify("while [ -f /tmp/run ]; do curl -s -o /dev/null -w '%{http_code}\\n' --max-time 5 -H 'Host: shop.test' http://localhost/ >> /tmp/codes; sleep 0.05; done")}`);
@@ -273,6 +293,8 @@ await step('Cloudflare Load Balancing (fake Cloudflare API)', async () => {
   check(st.lbs.every((l) => l.session_affinity === 'cookie' && l.proxied), 'sticky sessions + proxied');
   const info = await api('GET', `/projects/${project.id}/lb`);
   check(info.cloudflare_health?.[IP.src] === true && info.cloudflare_health?.[IP.new] === true, 'Cloudflare health shown for both');
+  const t = await api('GET', `/projects/${project.id}/lb/traffic`);
+  check(t.provider === 'cloudflare' && t.servers.length === 2 && !t.series, 'LB traffic: Cloudflare LB lists each server (from their own logs)');
   const { job: d } = await api('POST', `/projects/${project.id}/lb/member`, { deployment: ids[0], action: 'drain' });
   await waitJob(d);
   st = (await cfState()).lb;

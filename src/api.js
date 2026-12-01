@@ -45,7 +45,7 @@ import { previewCopy, portMap } from './ops/copyproject.js';
 import { previewReset, resetOptions, removalProblem, deleteProjectRecord, safeDir } from './ops/wipe.js';
 import { previewReinstall, reinstallOptions, REINSTALL_OS } from './ops/reinstall.js';
 import { isLb, lbConfig } from './ops/lb.js';
-import { METHODS as LB_METHODS, nginxConfig } from './lb/nginx.js';
+import { METHODS as LB_METHODS, nginxConfig, lbLogPath } from './lb/nginx.js';
 import { cloudflareHealth } from './lb/cloudflare.js';
 import { ENGINE_NAMES, dbServerPublic, getDbServer } from './ops/dbserver.js';
 import { planUpgrade } from './ops/osupgrade.js';
@@ -65,7 +65,7 @@ import * as nginxSites from './ops/nginxsites.js';
 import './ops/proxy.js';
 import { parseHosts, cleanSiteFolder, findFoldersScript, parseFolders } from './ops/proxycheck.js';
 import { POWER, serverRoles, productionGuard, envImpact, listUsers, changePassword, USER_RE, scanPorts, listFolders, makeFolder, cleanFolder } from './ops/serverctl.js';
-import { trafficSummary, trafficNow, logSources, readLog, collectTraffic } from './ops/traffic.js';
+import { trafficSummary, trafficNow, lbTrafficSummary, logSources, readLog, collectTraffic } from './ops/traffic.js';
 import { usageSummary } from './ops/usage.js';
 import { watchServer, tailLog } from './live.js';
 import { parseFlow, applyFlow, remapServers } from './ops/flow.js';
@@ -889,6 +889,25 @@ api.get('/projects/:id/lb', async (req, res) => {
   const lbs = getServer(p.lb_server_id);
   if (lbs) out.nginx_preview = nginxConfig(p, deps, lbs, cfg);
   out.db_server = dbServerPublic(p.db_server_id ? getDbServer(p.db_server_id) : null);
+  res.json(out);
+});
+
+// Load balancer traffic of this project only: requests/min, errors, and the split over the servers.
+api.get('/projects/:id/lb/traffic', async (req, res) => {
+  const p = mustProject(req.params.id);
+  const minutes = [60, 360, 1440, 10080].includes(Number(req.query.minutes)) ? Number(req.query.minutes) : 60;
+  const deps = deploymentsOf(p.id);
+  const out = { provider: isLb(p) ? p.lb_provider : null, enabled: !!Number(getSetting('traffic_enabled')) };
+  if (isLb(p) && p.lb_provider === 'own') {
+    const lbs = getServer(p.lb_server_id);
+    if (lbs && bool(req.query.collect)) await collectTraffic(lbs).catch(() => {});
+    const st = parseJSON(getServer(p.lb_server_id)?.traffic_state, {}) || {};
+    Object.assign(out, lbTrafficSummary(p.id, minutes, deps), { log: lbLogPath(p), lb_server: lbs ? { id: lbs.id, name: lbs.name } : null, polled_at: st.polled_at || null, error: st.error || null });
+  } else {
+    // Cloudflare Load Balancing: no LB log to read — show what each server's own access log says.
+    const now = trafficNow(deps.map((d) => d.server_id));
+    out.servers = deps.map((d) => ({ server_id: d.server_id, server_name: d.server_name, lb_state: d.lb_state, rpm_now: now[d.server_id]?.rpm ?? null, err: now[d.server_id]?.err ?? null }));
+  }
   res.json(out);
 });
 

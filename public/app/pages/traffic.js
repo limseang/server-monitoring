@@ -1,6 +1,7 @@
 import { ref, reactive, computed, watch, onMounted } from '/vendor/vue.js';
 import { store, http, toast, openDialog, confirmBox, runJob } from '../lib.js';
 import { HealthPill, Ago } from '../components.js';
+import { TrafficChart } from '../trafficview.js';
 
 const STATE = {
   active: ['badge-green', 'Gets visitors'],
@@ -8,11 +9,87 @@ const STATE = {
   off: ['badge-gray', 'Out'],
 };
 
+/** Traffic of this project's load balancer only: requests/min, errors, and which server got how much. */
+const LbTraffic = {
+  props: { project: Object },
+  components: { TrafficChart, Ago },
+  setup(props) {
+    const minutes = ref(60);
+    const t = ref(null);
+    const reading = ref(false);
+    async function load(collect = false) {
+      try {
+        t.value = await http.get(`/projects/${props.project.id}/lb/traffic?minutes=${minutes.value}${collect ? '&collect=1' : ''}`);
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    }
+    async function readNow() {
+      reading.value = true;
+      await load(true);
+      reading.value = false;
+    }
+    onMounted(() => load());
+    watch(minutes, () => load());
+    watch(() => store.live, () => load());
+    const RANGES = [[60, '1 hour'], [360, '6 hours'], [1440, '24 hours'], [10080, '7 days']];
+    const own = computed(() => t.value?.provider === 'own');
+    const fmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Number(n).toLocaleString());
+    return { minutes, t, reading, readNow, RANGES, own, fmt, STATE };
+  },
+  template: `
+  <div class="card">
+    <div class="card-head"><div><h3>Load balancer traffic</h3>
+      <div class="hint" v-if="own">Only {{ project.name }} — read from the load balancer's own log on {{ t && t.lb_server ? t.lb_server.name : 'the LB server' }}, so other sites on that server are not counted.</div>
+      <div class="hint" v-else-if="t">Cloudflare Load Balancing has no log Switchboard can read. Below is what each server's own nginx log says (that can include other sites on the same server).</div></div>
+      <div v-if="own" class="row gap-8 wrap"><div class="seg"><button v-for="r in RANGES" :key="r[0]" :class="{ on: minutes === r[0] }" @click="minutes = r[0]">{{ r[1] }}</button></div>
+        <button class="btn btn-sm" @click="readNow" :disabled="reading"><span v-if="reading" class="spinner"></span>Read now</button></div></div>
+    <div v-if="!t" class="card-body muted">Loading…</div>
+    <template v-else-if="own">
+      <div class="card-body stack" style="gap:12px">
+        <div v-if="!t.enabled" class="alert alert-warn"><span class="alert-icon">⚠</span><span>Reading traffic logs is off (Settings → Monitoring), so these numbers only change when you click "Read now".</span></div>
+        <div v-if="t.error" class="alert alert-warn"><span class="alert-icon">⚠</span><span>Reading the log on {{ t.lb_server && t.lb_server.name }}: {{ t.error }}</span></div>
+        <div v-if="!t.total.req" class="alert alert-info"><span class="alert-icon">ℹ</span><span>No requests counted yet — new numbers come in every minute. nginx writes this project's LB log to <span class="mono">{{ t.log }}</span> (a load balancer set up before this update gets it on its own within a minute or two).</span></div>
+        <div class="tiles">
+          <div class="tile"><div class="tile-label">Requests / min now</div><div class="tile-value">{{ t.rpm_now }}</div><div class="tile-sub">last 5 minutes</div></div>
+          <div class="tile" :class="{ 'tile-bad': t.err_now >= 5 }"><div class="tile-label">Server errors now</div><div class="tile-value">{{ t.err_now }}<span class="muted">%</span></div><div class="tile-sub">5xx in the last 5 minutes</div></div>
+          <div class="tile"><div class="tile-label">Requests</div><div class="tile-value">{{ fmt(t.total.req) }}</div><div class="tile-sub">{{ t.total.req ? Math.round(t.total.s5 / t.total.req * 1000) / 10 : 0 }}% 5xx · {{ t.total.req ? Math.round(t.total.s4 / t.total.req * 1000) / 10 : 0 }}% 4xx</div></div>
+          <div class="tile"><div class="tile-label">Avg response</div><div class="tile-value">{{ t.avg_ms != null ? t.avg_ms : '—' }}<span class="muted" v-if="t.avg_ms != null"> ms</span></div><div class="tile-sub"><span v-if="t.polled_at">read <ago :at="t.polled_at" /></span></div></div>
+        </div>
+        <traffic-chart :series="t.series" :per-bar="t.per_bar" />
+      </div>
+      <div class="table-wrap"><table class="table">
+        <thead><tr><th>Server</th><th>Requests</th><th>Share</th><th>Req/min now</th><th>5xx</th><th>Avg</th></tr></thead>
+        <tbody><tr v-for="s in t.servers" :key="s.upstream || s.server_id" class="lb-traffic-row">
+          <td><a v-if="s.server_id" :href="'#/servers/' + s.server_id" class="strong">{{ s.server_name }}</a><span v-else class="muted">{{ s.server_name }}</span>
+            <span v-if="s.lb_state && s.lb_state !== 'active'" class="badge" :class="STATE[s.lb_state][0]" style="margin-left:6px">{{ STATE[s.lb_state][1] }}</span>
+            <div class="tiny muted mono" v-if="s.upstream && s.upstream !== '-'">{{ s.upstream }}</div></td>
+          <td>{{ fmt(s.req) }}</td>
+          <td style="min-width:140px"><div class="row gap-6"><div style="flex:1;height:8px;border-radius:4px;background:var(--border)"><div :style="{ width: s.share + '%', height: '100%', borderRadius: '4px', background: 'var(--accent)' }"></div></div><span class="small">{{ s.share }}%</span></div></td>
+          <td>{{ s.rpm_now }}</td>
+          <td :class="s.err >= 5 ? 'text-red' : ''">{{ s.s5 }} <span class="muted tiny">({{ s.err }}%)</span></td>
+          <td>{{ s.avg_ms != null ? s.avg_ms + ' ms' : '—' }}</td>
+        </tr></tbody>
+      </table></div>
+      <div class="hint" style="padding:0 18px 14px">"Answered by the load balancer" = nginx answered itself (e.g. no server reachable → 502). All servers on the server's own Traffic tab: that also counts other sites on it.</div>
+    </template>
+    <template v-else>
+      <div class="table-wrap"><table class="table">
+        <thead><tr><th>Server</th><th>Req/min now (whole server)</th><th>5xx</th></tr></thead>
+        <tbody><tr v-for="s in t.servers" :key="s.server_id">
+          <td><a :href="'#/servers/' + s.server_id" class="strong">{{ s.server_name }}</a></td>
+          <td>{{ s.rpm_now != null ? s.rpm_now : '—' }}</td><td>{{ s.err != null ? s.err + '%' : '—' }}</td>
+        </tr></tbody>
+      </table></div>
+    </template>
+  </div>`,
+};
+
 /** Project → Traffic tab: single server vs load balanced, shared database, pool members. */
 export const TrafficTab = {
   props: { project: Object },
   emits: ['reload'],
-  components: { HealthPill, Ago },
+  components: { HealthPill, Ago, LbTraffic },
   setup(props, { emit }) {
     const info = ref(null);
     const dbServers = ref([]);
@@ -112,6 +189,8 @@ export const TrafficTab = {
         </template>
       </div>
     </div>
+
+    <lb-traffic v-if="lb" :project="p" />
 
     <div class="card" v-if="lb">
       <div class="card-head"><h3>Servers in the load balancer</h3>

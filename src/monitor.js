@@ -12,7 +12,7 @@ import { probe, certCheck } from './health.js';
 import { deploymentsOf, deploymentsOnServer, getDeployment, getProject, parseJSON, servesProduction, envLabel } from './models.js';
 import { refreshDnsState, dnsTargetProblem } from './ops/dns.js';
 import { dockerBin } from './ops/remote.js';
-import { isLb, lbRuntime, rotationSig, saveRuntime } from './ops/lb.js';
+import { isLb, lbRuntime, rotationSig, saveRuntime, CONF_TAG } from './ops/lb.js';
 import { inRotation } from './lb/nginx.js';
 import { httpCheck } from './health.js';
 import { getServer } from './models.js';
@@ -70,7 +70,10 @@ async function evaluateLb(project) {
   const rt = lbRuntime(project);
   const ctx = { projectId: project.id, link: `#/projects/${project.id}` };
   const sig = rotationSig(project, deps);
-  if (rt.applied_sig && sig !== rt.applied_sig && !hasActiveJob(project.id)) {
+  if (rt.applied_sig && !rt.applied_sig.startsWith(CONF_TAG) && !hasActiveJob(project.id)) {
+    // Made by an older Switchboard: write the newer nginx config once (same servers, nothing to alert about).
+    enqueue({ type: 'lb-apply', title: `Update load balancer config (${project.name})`, projectId: project.id, user: 'auto' });
+  } else if (rt.applied_sig && sig !== rt.applied_sig && !hasActiveJob(project.id)) {
     const on = new Set(inRotation(deps).map((d) => d.id));
     const out = deps.filter((d) => d.lb_state === 'active' && !on.has(d.id)).map((d) => d.server_name);
     const back = deps.filter((d) => on.has(d.id) && d.health === 'up').map((d) => d.server_name);
