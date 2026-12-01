@@ -60,7 +60,7 @@ export function nginxConfig(project, members, lbServer, cfg = {}) {
   lines.push('    keepalive 32;', '}', '');
   lines.push(`map $http_x_forwarded_proto $${up}_proto { default $http_x_forwarded_proto; "" $scheme; }`, '');
   lines.push(
-    `log_format ${up}_lb '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" rt=$request_time up=$upstream_addr';`,
+    `log_format ${up}_lb '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" rt=$request_time host=$host up=$upstream_addr';`,
     '',
   );
   const accessLog = `    access_log ${lbLogPath(project)} ${up}_lb;`;

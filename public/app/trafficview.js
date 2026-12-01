@@ -17,8 +17,10 @@ const niceMax = (v) => {
 };
 
 export const TrafficChart = {
-  props: { series: Array, perBar: Number },
+  // classes: what each bar is stacked by (default: status class); e.g. one per backend server
+  props: { series: Array, perBar: Number, classes: Array },
   setup(props) {
+    const cls = computed(() => props.classes || CLASSES);
     const W = 900;
     const H = 220;
     const PAD = { l: 44, r: 8, t: 10, b: 24 };
@@ -30,7 +32,7 @@ export const TrafficChart = {
       (props.series || []).map((b, i) => {
         let acc = 0;
         const segs = [];
-        for (const c of CLASSES) {
+        for (const c of cls.value) {
           const v = b[c.k];
           if (!v) continue;
           const y0 = y(acc);
@@ -51,7 +53,7 @@ export const TrafficChart = {
       return s.map((b, i) => ({ i, b })).filter((x) => x.i % step === 0).map((x) => ({ x: PAD.l + x.i * bw.value + bw.value / 2, t: new Date(x.b.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }));
     });
     const per = computed(() => (props.perBar >= 1 ? `${props.perBar} min` : 'minute'));
-    return { W, H, PAD, hover, bars, ticks, labels, bw, CLASSES, per };
+    return { W, H, PAD, hover, bars, ticks, labels, bw, CLASSES: cls, per };
   },
   template: `
   <div class="tchart">

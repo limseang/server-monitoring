@@ -88,3 +88,49 @@
   .live-num, .tiles-live .meter-fill, .tchart-live .tchart-x span, .tchart-live .tchart-y span, .live-head, .tchart-bars rect.tbar { transition: none !important; }
   .tiles-live .meter-fill::after, .live-head::after, .tchart-bars rect.tbar, .log .l-new { animation: none !important; }
 }
+
+/* ------------------------------------------------------------------ LB log explorer (project → Traffic · LB) */
+.seg-sm button { font-size: 12px; padding: 3px 9px; }
+.seg button.st-2.on { color: var(--green); }
+.seg button.st-3.on { color: var(--blue); }
+.seg button.st-4.on { color: var(--amber); }
+.seg button.st-5.on { color: var(--red); }
+.lbx-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; vertical-align: 1px; flex: none; }
+.lbx-bar { flex: 1; height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.lbx-bar > div { height: 100%; border-radius: 4px; transition: width 0.6s ease; }
+.lbx-srv { cursor: pointer; }
+.lbx-srv.on td { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.lbx-log { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); max-height: 560px; overflow: auto; font-size: 12.5px; overscroll-behavior: contain; }
+.lbx-head, .lbx-line { display: grid; grid-template-columns: 76px 52px minmax(0, 1fr) 56px minmax(90px, 150px) 118px; gap: 10px; align-items: center; padding: 5px 12px 5px 10px; }
+.lbx-head { position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(--muted); font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid var(--border); }
+.lbx-head .r, .lbx-line .r { text-align: right; }
+.lbx-line { border-left: 3px solid transparent; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); cursor: pointer; }
+.lbx-line:hover, .lbx-line.open { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.lbx-line:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.lbx-line.st-2 { border-left-color: color-mix(in srgb, var(--green) 55%, transparent); }
+.lbx-line.st-3 { border-left-color: color-mix(in srgb, var(--blue) 70%, transparent); }
+.lbx-line.st-4 { border-left-color: var(--amber); }
+.lbx-line.st-5 { border-left-color: var(--red); background: color-mix(in srgb, var(--red) 6%, transparent); }
+.lbx-st { display: inline-block; min-width: 36px; text-align: center; font: 700 11.5px var(--mono); padding: 1px 6px; border-radius: 5px; }
+.st-2 .lbx-st, .lbx-st.st-2 { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
+.st-3 .lbx-st, .lbx-st.st-3 { color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, transparent); }
+.st-4 .lbx-st, .lbx-st.st-4 { color: var(--amber); background: color-mix(in srgb, var(--amber) 16%, transparent); }
+.st-5 .lbx-st, .lbx-st.st-5 { color: var(--red); background: color-mix(in srgb, var(--red) 16%, transparent); }
+.lbx-req { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lbx-req b { font-weight: 700; margin-right: 2px; }
+.lbx-srvname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lbx-detail { padding: 10px 14px 12px 22px; background: var(--panel); border-bottom: 1px solid var(--border); border-left: 3px solid var(--accent); }
+.lbx-new { animation: lbx-in 1.6s ease-out; }
+@keyframes lbx-in {
+  from { background: color-mix(in srgb, var(--accent) 22%, transparent); transform: translateY(-4px); }
+  to { transform: none; }
+}
+@media (prefers-reduced-motion: reduce) { .lbx-new { animation: none; } .lbx-bar > div { transition: none; } }
+@media (max-width: 720px) {
+  .lbx-head { display: none; }
+  .lbx-line { grid-template-columns: 64px 46px minmax(0, 1fr); row-gap: 2px; }
+  .lbx-line > :nth-child(4), .lbx-line > :nth-child(5), .lbx-line > :nth-child(6) { grid-column: auto; font-size: 11.5px; }
+  .lbx-line > :nth-child(4) { grid-column: 1; text-align: left; }
+  .lbx-line > :nth-child(5) { grid-column: 2 / 4; }
+  .lbx-line > :nth-child(6) { display: none; }
+}

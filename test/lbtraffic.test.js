@@ -8,7 +8,7 @@ import path from 'node:path';
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-lbtraffic-test-'));
 const { insert, run } = await import('../src/db.js');
 const { nginxConfig, lbLogPath } = await import('../src/lb/nginx.js');
-const { upstreamOf, aggregateLb, lbTrafficSummary } = await import('../src/ops/traffic.js');
+const { upstreamOf, aggregateLb, lbTrafficSummary, parseLbEntry } = await import('../src/ops/traffic.js');
 
 const project = { id: 1, slug: 'shop', name: 'Shop', domain: 'shop.test', dns_records: '[]', health_scheme: 'http', health_port: 8080 };
 const members = [
@@ -26,7 +26,7 @@ const line = (status, up, ua = 'curl/8') => `1.2.3.4 - - [${stamp}] "GET /x HTTP
 test('nginx config writes the LB log of this project with the answering server', () => {
   const conf = nginxConfig(project, members, { ip: '10.0.0.9' }, {});
   assert.equal(lbLogPath(project), '/var/log/nginx/switchboard-shop.access.log');
-  assert.match(conf, /log_format sb_shop_lb '.*rt=\$request_time up=\$upstream_addr';/);
+  assert.match(conf, /log_format sb_shop_lb '.*rt=\$request_time host=\$host up=\$upstream_addr';/);
   assert.match(conf, /server_name shop\.test;\n {4}access_log \/var\/log\/nginx\/switchboard-shop\.access\.log sb_shop_lb;/);
 });
 
@@ -62,4 +62,15 @@ test('LB traffic is counted per backend server and named', () => {
   assert.equal(b.req, 1);
   assert.equal(s.servers.find((x) => x.upstream === '-').server_name, 'answered by the load balancer');
   assert.equal(s.avg_ms, 20);
+});
+
+test('parseLbEntry gives every detail of one request for the log explorer', () => {
+  const l = '9.9.9.9 - - [01/Dec/2026:17:05:09 +0700] "POST /api/login?next=%2F HTTP/2.0" 422 51 "https://shop.test/" "Mozilla/5.0 (X)" rt=0.153 host=api.shop.test up=10.0.0.2:8080';
+  const e = parseLbEntry(l, members);
+  assert.deepEqual(
+    { t: e.t, ip: e.ip, method: e.method, path: e.path, status: e.status, ms: e.ms, host: e.host, server: e.server_name, ref: e.referer, ua: e.ua },
+    { t: '2026-12-01T10:05:09.000Z', ip: '9.9.9.9', method: 'POST', path: '/api/login?next=%2F', status: 422, ms: 153, host: 'api.shop.test', server: 'web-b', ref: 'https://shop.test/', ua: 'Mozilla/5.0 (X)' },
+  );
+  assert.equal(parseLbEntry(line(502, '-'), members).server_name, 'load balancer');
+  assert.equal(parseLbEntry('garbage', members), null);
 });

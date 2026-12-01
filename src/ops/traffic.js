@@ -121,6 +121,47 @@ export function upstreamOf(line) {
   return /^[A-Za-z0-9.:[\]_-]{1,80}$/.test(last) ? last : '-';
 }
 
+/** Finds the project server behind an upstream address ("10.0.0.1:8080", "[::1]:80"). */
+export function memberOfUpstream(members, up) {
+  if (!up || up === '-') return null;
+  const ip = up.startsWith('[') ? up.slice(1, up.indexOf(']')) : up.replace(/:\d+$/, '');
+  return members.find((m) => [m.server_ip, m.server_private_ip].filter(Boolean).includes(ip)) || null;
+}
+
+// LB log line: combined format + " rt=… host=… up=…"
+const LB_LINE = /^(\S+) \S+ (\S+) \[(\d{2})\/(\w{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-]\d{4})\] "((?:[^"\\]|\\.)*)" (\d{3}) (\d+|-) "((?:[^"\\]|\\.)*)" "((?:[^"\\]|\\.)*)"(.*)$/;
+
+/** One request of the LB log with every detail, for the log explorer. */
+export function parseLbEntry(line, members = []) {
+  const m = LB_LINE.exec(line);
+  if (!m) return null;
+  const [, ip, user, dd, mon, yyyy, hh, mi, ss, tz, request, status, bytes, referer, ua, rest] = m;
+  const off = (tz[0] === '-' ? -1 : 1) * (Number(tz.slice(1, 3)) * 60 + Number(tz.slice(3)));
+  const t = Date.UTC(Number(yyyy), MONTHS[mon] ?? 0, Number(dd), Number(hh), Number(mi), Number(ss)) - off * 60000;
+  const [method = '', url = '', proto = ''] = request.split(' ');
+  const rt = rest.match(/(?:^|\s)rt=(\d+\.\d+)/);
+  const host = rest.match(/(?:^|\s)host=(\S+)/);
+  const upstream = upstreamOf(line);
+  const member = memberOfUpstream(members, upstream);
+  return {
+    t: new Date(t).toISOString(),
+    ip,
+    user: user === '-' ? null : user,
+    method: method.slice(0, 16),
+    path: url.slice(0, 1000) || request.slice(0, 200),
+    proto: proto.slice(0, 16),
+    status: Number(status),
+    bytes: bytes === '-' ? 0 : Number(bytes),
+    referer: referer === '-' ? null : referer.slice(0, 500),
+    ua: ua.slice(0, 500),
+    ms: rt ? Math.round(Number(rt[1]) * 1000) : null,
+    host: host && host[1] !== '-' ? host[1].slice(0, 200) : null,
+    upstream,
+    server_id: member?.server_id ?? null,
+    server_name: upstream === '-' ? 'load balancer' : member?.server_name || 'unknown server',
+  };
+}
+
 /** Fold the lines of one load balancer log into per-minute, per-backend counts. */
 export function aggregateLb(lines) {
   const out = new Map();
@@ -426,10 +467,12 @@ export function lbTrafficSummary(projectId, minutes, members = []) {
   const tot = { req: 0, s2: 0, s3: 0, s4: 0, s5: 0, rt_sum: 0, rt_n: 0 };
   const now = { req: 0, s5: 0 };
   const byUp = new Map();
+  const perUp = series.map(() => ({})); // bucket → upstream → requests
   for (const r of rows) {
     const idx = Math.min(buckets - 1, Math.max(0, Math.floor((Date.parse(`${r.minute}:00Z`) - start) / (size * 60000))));
     for (const k of ['req', 's2', 's3', 's4', 's5']) series[idx][k] += r[k];
     for (const k of Object.keys(tot)) tot[k] += r[k];
+    perUp[idx][r.upstream] = (perUp[idx][r.upstream] || 0) + r.req;
     let u = byUp.get(r.upstream);
     if (!u) byUp.set(r.upstream, (u = { upstream: r.upstream, req: 0, s4: 0, s5: 0, rt_sum: 0, rt_n: 0, req5: 0 }));
     for (const k of ['req', 's4', 's5', 'rt_sum', 'rt_n']) u[k] += r[k];
@@ -439,11 +482,9 @@ export function lbTrafficSummary(projectId, minutes, members = []) {
       now.s5 += r.s5;
     }
   }
-  const ipOf = (a) => (a.startsWith('[') ? a.slice(1, a.indexOf(']')) : a.replace(/:\d+$/, ''));
-  const memberFor = (up) => members.find((m) => [m.server_ip, m.server_private_ip].filter(Boolean).includes(ipOf(up)));
   const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : 0);
   const servers = [...byUp.values()].map((u) => {
-    const m = u.upstream === '-' ? null : memberFor(u.upstream);
+    const m = memberOfUpstream(members, u.upstream);
     return {
       upstream: u.upstream,
       server_id: m?.server_id ?? null,
@@ -461,7 +502,16 @@ export function lbTrafficSummary(projectId, minutes, members = []) {
   // Members that got nothing in this time still get a row (0 requests is worth seeing).
   for (const m of members) if (!servers.some((s) => s.server_id === m.server_id)) servers.push({ upstream: null, server_id: m.server_id, server_name: m.server_name, lb_state: m.lb_state, req: 0, share: 0, err: 0, s4: 0, s5: 0, avg_ms: null, rpm_now: 0 });
   servers.sort((a, b) => b.req - a.req);
+  // The same chart split by backend server: one key per server (u0, u1, …), busiest first.
+  const keys = servers.filter((x) => x.upstream).map((x, i) => ({ k: `u${i}`, upstream: x.upstream, label: x.server_name }));
+  const server_series = series.map((b, i) => {
+    const o = { t: b.t, req: b.req };
+    for (const k of keys) o[k.k] = perUp[i][k.upstream] || 0;
+    return o;
+  });
   return {
+    server_keys: keys,
+    server_series,
     minutes,
     per_bar: size,
     series,

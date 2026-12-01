@@ -199,6 +199,16 @@ await step('Load balancer traffic: this project only, split by server', async ()
   check(t.provider === 'own' && d('total') === 30, `30 LB requests counted, other site's 7 left out (${d('total')})`);
   check(d('vps-src') > 0 && d('vps-new') > 0 && d('vps-src') + d('vps-new') === 30, `split by server: vps-src ${d('vps-src')}, vps-new ${d('vps-new')}`);
   check(t.rpm_now > 0 && t.err_now === 0 && t.series.some((b) => b.req), `requests/min now ${t.rpm_now}, ${t.err_now}% errors, chart has data`);
+  check(t.server_keys.length >= 2 && t.server_series.some((b) => t.server_keys.every((k) => b[k.k] > 0)), 'chart can be split by server');
+  // Log explorer: single requests with all details, filters
+  const lg = await api('GET', `/projects/${project.id}/lb/logs?lines=30`);
+  const e = lg.entries[0];
+  check(lg.entries.length === 30 && lg.entries.every((x) => x.host === 'shop.test' && x.status === 200 && x.method === 'GET'), 'log explorer: 30 newest requests, all for shop.test (other site not in it)');
+  check(['vps-src', 'vps-new'].includes(e?.server_name) && /^172\.30\.0\.2[12]:8080$/.test(e?.upstream) && e.ms != null && e.ip && e.ua && Date.parse(e.t) > Date.now() - 5 * 60000, `a line has every detail (${e?.server_name}, ${e?.ms} ms, ${e?.ip})`);
+  const only = await api('GET', `/projects/${project.id}/lb/logs?lines=100&server=${S.new.id}`);
+  check(only.entries.length >= d('vps-new') && only.entries.every((x) => x.server_name === 'vps-new'), `filter by server: ${only.entries.length} from vps-new only`);
+  check((await api('GET', `/projects/${project.id}/lb/logs?status=5`)).entries.length === 0, 'filter 5xx: none');
+  check((await api('GET', `/projects/${project.id}/lb/logs?q=nothing-like-this`)).entries.length === 0, 'path search with no match: none');
   on('vps-lb', 'rm -f /etc/nginx/conf.d/other-site.conf && nginx -s reload');
 });
 

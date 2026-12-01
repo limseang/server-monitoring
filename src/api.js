@@ -65,7 +65,7 @@ import * as nginxSites from './ops/nginxsites.js';
 import './ops/proxy.js';
 import { parseHosts, cleanSiteFolder, findFoldersScript, parseFolders } from './ops/proxycheck.js';
 import { POWER, serverRoles, productionGuard, envImpact, listUsers, changePassword, USER_RE, scanPorts, listFolders, makeFolder, cleanFolder } from './ops/serverctl.js';
-import { trafficSummary, trafficNow, lbTrafficSummary, logSources, readLog, collectTraffic } from './ops/traffic.js';
+import { trafficSummary, trafficNow, lbTrafficSummary, parseLbEntry, logSources, readLog, collectTraffic } from './ops/traffic.js';
 import { usageSummary } from './ops/usage.js';
 import { watchServer, tailLog } from './live.js';
 import { parseFlow, applyFlow, remapServers } from './ops/flow.js';
@@ -909,6 +909,37 @@ api.get('/projects/:id/lb/traffic', async (req, res) => {
     out.servers = deps.map((d) => ({ server_id: d.server_id, server_name: d.server_name, lb_state: d.lb_state, rpm_now: now[d.server_id]?.rpm ?? null, err: now[d.server_id]?.err ?? null }));
   }
   res.json(out);
+});
+
+// Log explorer: the newest requests of this project's load balancer, parsed and filtered.
+api.get('/projects/:id/lb/logs', async (req, res) => {
+  const p = mustProject(req.params.id);
+  if (!isLb(p) || p.lb_provider !== 'own') throw bad('Only a load balancer on your own server (nginx) has a log to read');
+  const lbs = getServer(p.lb_server_id);
+  if (!lbs) throw bad('No load balancer server');
+  const limit = int(req.query.lines, 300, 20, 1000);
+  const f = {
+    status: str(req.query.status, 3), // "5" = 5xx, "404" = exactly 404
+    server: str(req.query.server, 20), // server id, or "lb" = answered by the load balancer
+    q: str(req.query.q, 200).toLowerCase(),
+    ip: str(req.query.ip, 64),
+    from: req.query.minutes ? Date.now() - int(req.query.minutes, 60, 1, 10080) * 60000 : 0,
+  };
+  const filtering = f.status || f.server || f.q || f.ip || f.from;
+  const deps = deploymentsOf(p.id);
+  const raw = await readLog(lbs, `file:${lbLogPath(p)}`, filtering ? 2000 : limit);
+  const entries = [];
+  for (let i = raw.length - 1; i >= 0 && entries.length < limit; i--) {
+    const e = parseLbEntry(raw[i], deps);
+    if (!e) continue;
+    if (f.from && Date.parse(e.t) < f.from) break; // older from here on
+    if (f.status && !String(e.status).startsWith(f.status)) continue;
+    if (f.server && (f.server === 'lb' ? e.upstream !== '-' : String(e.server_id) !== f.server)) continue;
+    if (f.ip && !e.ip.startsWith(f.ip)) continue;
+    if (f.q && !`${e.host || ''}${e.path} ${e.method} ${e.ua}`.toLowerCase().includes(f.q)) continue;
+    entries.push(e);
+  }
+  res.json({ entries, read: raw.length, log: lbLogPath(p), lb_server: { id: lbs.id, name: lbs.name } });
 });
 
 api.post('/projects/:id/lb/enable', (req, res) => {
