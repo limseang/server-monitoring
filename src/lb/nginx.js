@@ -10,6 +10,11 @@ import { parseJSON } from '../models.js';
 import { runRemote, asRoot, shq } from '../ops/remote.js';
 
 export const confPath = (project) => `/etc/nginx/conf.d/switchboard-${project.slug.replace(/[^a-z0-9-]/g, '-')}.conf`;
+/**
+ * The load balancer's own access log, so this project's LB traffic can be read apart from the other
+ * sites on that server. Combined format + request time + which server answered ($upstream_addr).
+ */
+export const lbLogPath = (project) => `/var/log/nginx/switchboard-${project.slug.replace(/[^a-z0-9-]/g, '-')}.access.log`;
 const upstreamName = (project) => `sb_${project.slug.replace(/[^a-z0-9]/g, '_')}`;
 const SAFE_PATH = /^\/[A-Za-z0-9._\/-]+$/;
 export const METHODS = { least_conn: 'least_conn;', round_robin: '', ip_hash: 'ip_hash;' };
@@ -54,6 +59,11 @@ export function nginxConfig(project, members, lbServer, cfg = {}) {
   if (!members.length) lines.push('    server 127.0.0.1:9 down; # no servers yet');
   lines.push('    keepalive 32;', '}', '');
   lines.push(`map $http_x_forwarded_proto $${up}_proto { default $http_x_forwarded_proto; "" $scheme; }`, '');
+  lines.push(
+    `log_format ${up}_lb '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" rt=$request_time host=$host up=$upstream_addr';`,
+    '',
+  );
+  const accessLog = `    access_log ${lbLogPath(project)} ${up}_lb;`;
 
   const location = [
     '    location = /__switchboard_lb { access_log off; return 200 "ok"; }',
@@ -81,7 +91,7 @@ export function nginxConfig(project, members, lbServer, cfg = {}) {
   location.push('    }');
 
   const serverName = names.length ? names.join(' ') : '_';
-  lines.push('server {', '    listen 80;', '    listen [::]:80;', `    server_name ${serverName};`, ...location, '}');
+  lines.push('server {', '    listen 80;', '    listen [::]:80;', `    server_name ${serverName};`, accessLog, ...location, '}');
   if (cfg.tls_cert && cfg.tls_key) {
     lines.push(
       '',
@@ -89,6 +99,7 @@ export function nginxConfig(project, members, lbServer, cfg = {}) {
       '    listen 443 ssl;',
       '    listen [::]:443 ssl;',
       `    server_name ${serverName};`,
+      accessLog,
       `    ssl_certificate ${cfg.tls_cert};`,
       `    ssl_certificate_key ${cfg.tls_key};`,
       '    ssl_protocols TLSv1.2 TLSv1.3;',

@@ -6,6 +6,7 @@ import { getSetting } from '../settings.js';
 import { connect, exec, shq } from '../ssh.js';
 import { asRoot, dockerBin } from './remote.js';
 import { isoAgo } from '../util.js';
+import { lbLogPath } from '../lb/nginx.js';
 
 /**
  * Traffic: every minute Switchboard reads what is NEW in each server's nginx access logs (it
@@ -109,6 +110,90 @@ export function aggregate(lines) {
   return mins;
 }
 
+/**
+ * Which backend server answered, from the LB log's "up=$upstream_addr". With retries nginx writes
+ * "a:80, b:80" (and " : " after an internal redirect) — the last one is the server that answered.
+ */
+export function upstreamOf(line) {
+  const m = line.match(/ up=(\S.*)$/);
+  if (!m) return '-';
+  const last = m[1].trim().split(/,\s*|\s+:\s+/).pop();
+  return /^[A-Za-z0-9.:[\]_-]{1,80}$/.test(last) ? last : '-';
+}
+
+/** Finds the project server behind an upstream address ("10.0.0.1:8080", "[::1]:80"). */
+export function memberOfUpstream(members, up) {
+  if (!up || up === '-') return null;
+  const ip = up.startsWith('[') ? up.slice(1, up.indexOf(']')) : up.replace(/:\d+$/, '');
+  return members.find((m) => [m.server_ip, m.server_private_ip].filter(Boolean).includes(ip)) || null;
+}
+
+// LB log line: combined format + " rt=… host=… up=…"
+const LB_LINE = /^(\S+) \S+ (\S+) \[(\d{2})\/(\w{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-]\d{4})\] "((?:[^"\\]|\\.)*)" (\d{3}) (\d+|-) "((?:[^"\\]|\\.)*)" "((?:[^"\\]|\\.)*)"(.*)$/;
+
+/** One request of the LB log with every detail, for the log explorer. */
+export function parseLbEntry(line, members = []) {
+  const m = LB_LINE.exec(line);
+  if (!m) return null;
+  const [, ip, user, dd, mon, yyyy, hh, mi, ss, tz, request, status, bytes, referer, ua, rest] = m;
+  const off = (tz[0] === '-' ? -1 : 1) * (Number(tz.slice(1, 3)) * 60 + Number(tz.slice(3)));
+  const t = Date.UTC(Number(yyyy), MONTHS[mon] ?? 0, Number(dd), Number(hh), Number(mi), Number(ss)) - off * 60000;
+  const [method = '', url = '', proto = ''] = request.split(' ');
+  const rt = rest.match(/(?:^|\s)rt=(\d+\.\d+)/);
+  const host = rest.match(/(?:^|\s)host=(\S+)/);
+  const upstream = upstreamOf(line);
+  const member = memberOfUpstream(members, upstream);
+  return {
+    t: new Date(t).toISOString(),
+    ip,
+    user: user === '-' ? null : user,
+    method: method.slice(0, 16),
+    path: url.slice(0, 1000) || request.slice(0, 200),
+    proto: proto.slice(0, 16),
+    status: Number(status),
+    bytes: bytes === '-' ? 0 : Number(bytes),
+    referer: referer === '-' ? null : referer.slice(0, 500),
+    ua: ua.slice(0, 500),
+    ms: rt ? Math.round(Number(rt[1]) * 1000) : null,
+    host: host && host[1] !== '-' ? host[1].slice(0, 200) : null,
+    upstream,
+    server_id: member?.server_id ?? null,
+    server_name: upstream === '-' ? 'load balancer' : member?.server_name || 'unknown server',
+  };
+}
+
+/** Fold the lines of one load balancer log into per-minute, per-backend counts. */
+export function aggregateLb(lines) {
+  const out = new Map();
+  for (const line of lines) {
+    const r = parseLine(line);
+    if (!r || SELF_UA.test(r.ua)) continue;
+    const up = upstreamOf(line);
+    const key = `${r.minute}|${up}`;
+    let b = out.get(key);
+    if (!b) out.set(key, (b = { minute: r.minute, upstream: up, req: 0, s2: 0, s3: 0, s4: 0, s5: 0, rt_sum: 0, rt_n: 0 }));
+    b.req++;
+    const cls = Math.floor(r.status / 100);
+    if (cls >= 2 && cls <= 5) b[`s${cls}`]++;
+    if (r.rt != null) {
+      b.rt_sum += r.rt;
+      b.rt_n++;
+    }
+  }
+  return [...out.values()];
+}
+
+function saveLb(projectId, rows) {
+  for (const b of rows) {
+    run(
+      `INSERT INTO lb_traffic (project_id, minute, upstream, req, s2, s3, s4, s5, rt_sum, rt_n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (project_id, minute, upstream) DO UPDATE SET req = req + excluded.req, s2 = s2 + excluded.s2, s3 = s3 + excluded.s3,
+         s4 = s4 + excluded.s4, s5 = s5 + excluded.s5, rt_sum = rt_sum + excluded.rt_sum, rt_n = rt_n + excluded.rt_n`,
+      projectId, b.minute, b.upstream, b.req, b.s2, b.s3, b.s4, b.s5, b.rt_sum, b.rt_n,
+    );
+  }
+}
+
 function saveMinutes(serverId, mins, sshFails, nowMinute) {
   if (sshFails) {
     const b = mins.get(nowMinute) || { req: 0, s2: 0, s3: 0, s4: 0, s5: 0, bytes: 0, rt_sum: 0, rt_n: 0, p: {}, i: {}, u: {}, c: {} };
@@ -194,6 +279,13 @@ async function readTraffic(server) {
         .map((m) => ({ type: m[1], path: m[2] }));
       st.discovered_at = new Date().toISOString();
     }
+    // A project's LB log is known by its file name — also lines still unread when its load balancer was just
+    // turned off or moved. Logs of load balancers running here now are read right away (not only after discovery).
+    const lbLogs = new Map(all('SELECT id, slug FROM projects').map((p) => [lbLogPath(p), p.id]));
+    for (const p of all("SELECT slug FROM projects WHERE traffic_mode = 'lb' AND lb_provider = 'own' AND lb_server_id = ?", server.id)) {
+      const f = lbLogPath(p);
+      if (!st.sources.some((s) => s.type === 'file' && s.path === f)) st.sources.push({ type: 'file', path: f });
+    }
     if (!st.sources.length) {
       update('servers', server.id, { traffic_state: JSON.stringify({ ...st, error: 'No nginx access log found on this server' }) });
       return 0;
@@ -202,13 +294,20 @@ async function readTraffic(server) {
     const r = await exec(conn, asRoot(server, pollScript(st, server, since)), { timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
     const lines = [];
     let sshFails = 0;
+    const lbLines = new Map(); // projectId → lines of its load balancer log
     let cur = null;
+    let lbProject = null;
     for (const line of r.stdout.split('\n')) {
       const m = line.match(/^@@(file|auth|docker|journal|end)(?: (\S+)(?: (\S+) (\d+))?)?$/);
       if (m) {
         cur = m[1];
+        lbProject = cur === 'file' ? lbLogs.get(m[2]) ?? null : null;
         if ((m[1] === 'file' || m[1] === 'auth') && m[2]) st.pos[m[2]] = { ino: m[3], off: Number(m[4]) };
         continue;
+      }
+      if (lbProject != null && line) {
+        if (!lbLines.has(lbProject)) lbLines.set(lbProject, []);
+        lbLines.get(lbProject).push(line);
       }
       if (cur === 'file' || cur === 'docker') lines.push(line);
       else if (cur === 'auth' && /sshd.*(Failed password|Invalid user|authentication failure)/.test(line)) sshFails++;
@@ -217,6 +316,7 @@ async function readTraffic(server) {
     const mins = aggregate(lines);
     for (const b of mins.values()) total += b.req;
     saveMinutes(server.id, mins, sshFails, new Date(nowSec * 1000).toISOString().slice(0, 16));
+    for (const [projectId, ls] of lbLines) saveLb(projectId, aggregateLb(ls));
     st.last = nowSec;
     st.error = null;
     st.polled_at = new Date().toISOString();
@@ -308,6 +408,7 @@ export async function collectAllTraffic() {
 
 export function pruneTraffic() {
   run('DELETE FROM traffic WHERE minute < ?', isoAgo(8 * 864e5).slice(0, 16));
+  run('DELETE FROM lb_traffic WHERE minute < ?', isoAgo(8 * 864e5).slice(0, 16));
 }
 
 /* ------------------------------------------------------------------ reading it back */
@@ -350,6 +451,77 @@ export function trafficSummary(serverId, minutes) {
     sources: st.sources || [],
     polled_at: st.polled_at || null,
     error: st.error || null,
+  };
+}
+
+/**
+ * A project's load balancer traffic: requests over time and how they were split over the backend
+ * servers. `members` are the project's deployments (to put server names on the upstream addresses).
+ */
+export function lbTrafficSummary(projectId, minutes, members = []) {
+  const from = isoAgo(minutes * 60000).slice(0, 16);
+  const from5 = isoAgo(5 * 60000).slice(0, 16);
+  const rows = all('SELECT * FROM lb_traffic WHERE project_id = ? AND minute >= ? ORDER BY minute', projectId, from);
+  const buckets = Math.min(minutes, 120);
+  const size = minutes / buckets;
+  const start = Date.parse(`${from}:00Z`);
+  const series = Array.from({ length: buckets }, (_, i) => ({ t: new Date(start + i * size * 60000).toISOString(), req: 0, s2: 0, s3: 0, s4: 0, s5: 0 }));
+  const tot = { req: 0, s2: 0, s3: 0, s4: 0, s5: 0, rt_sum: 0, rt_n: 0 };
+  const now = { req: 0, s5: 0 };
+  const byUp = new Map();
+  const perUp = series.map(() => ({})); // bucket → upstream → requests
+  for (const r of rows) {
+    const idx = Math.min(buckets - 1, Math.max(0, Math.floor((Date.parse(`${r.minute}:00Z`) - start) / (size * 60000))));
+    for (const k of ['req', 's2', 's3', 's4', 's5']) series[idx][k] += r[k];
+    for (const k of Object.keys(tot)) tot[k] += r[k];
+    perUp[idx][r.upstream] = (perUp[idx][r.upstream] || 0) + r.req;
+    let u = byUp.get(r.upstream);
+    if (!u) byUp.set(r.upstream, (u = { upstream: r.upstream, req: 0, s4: 0, s5: 0, rt_sum: 0, rt_n: 0, req5: 0 }));
+    for (const k of ['req', 's4', 's5', 'rt_sum', 'rt_n']) u[k] += r[k];
+    if (r.minute >= from5) {
+      u.req5 += r.req;
+      now.req += r.req;
+      now.s5 += r.s5;
+    }
+  }
+  const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : 0);
+  const servers = [...byUp.values()].map((u) => {
+    const m = memberOfUpstream(members, u.upstream);
+    return {
+      upstream: u.upstream,
+      server_id: m?.server_id ?? null,
+      server_name: u.upstream === '-' ? 'answered by the load balancer' : m?.server_name || 'unknown server',
+      lb_state: m?.lb_state ?? null,
+      req: u.req,
+      share: pct(u.req, tot.req),
+      err: pct(u.s5, u.req),
+      s4: u.s4,
+      s5: u.s5,
+      avg_ms: u.rt_n ? Math.round((u.rt_sum / u.rt_n) * 1000) : null,
+      rpm_now: Math.round((u.req5 / 5) * 10) / 10,
+    };
+  });
+  // Members that got nothing in this time still get a row (0 requests is worth seeing).
+  for (const m of members) if (!servers.some((s) => s.server_id === m.server_id)) servers.push({ upstream: null, server_id: m.server_id, server_name: m.server_name, lb_state: m.lb_state, req: 0, share: 0, err: 0, s4: 0, s5: 0, avg_ms: null, rpm_now: 0 });
+  servers.sort((a, b) => b.req - a.req);
+  // The same chart split by backend server: one key per server (u0, u1, …), busiest first.
+  const keys = servers.filter((x) => x.upstream).map((x, i) => ({ k: `u${i}`, upstream: x.upstream, label: x.server_name }));
+  const server_series = series.map((b, i) => {
+    const o = { t: b.t, req: b.req };
+    for (const k of keys) o[k.k] = perUp[i][k.upstream] || 0;
+    return o;
+  });
+  return {
+    server_keys: keys,
+    server_series,
+    minutes,
+    per_bar: size,
+    series,
+    total: tot,
+    rpm_now: Math.round((now.req / 5) * 10) / 10,
+    err_now: pct(now.s5, now.req),
+    avg_ms: tot.rt_n ? Math.round((tot.rt_sum / tot.rt_n) * 1000) : null,
+    servers,
   };
 }
 

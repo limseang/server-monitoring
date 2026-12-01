@@ -439,6 +439,22 @@ const MIGRATIONS = [
   `
   ALTER TABLE servers ADD COLUMN env TEXT NOT NULL DEFAULT 'flex';
   `,
+  // v23: load balancer traffic per project per minute per backend server (from the LB's own nginx access log)
+  `
+  CREATE TABLE lb_traffic (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    minute TEXT NOT NULL,
+    upstream TEXT NOT NULL,
+    req INTEGER NOT NULL DEFAULT 0,
+    s2 INTEGER NOT NULL DEFAULT 0,
+    s3 INTEGER NOT NULL DEFAULT 0,
+    s4 INTEGER NOT NULL DEFAULT 0,
+    s5 INTEGER NOT NULL DEFAULT 0,
+    rt_sum REAL NOT NULL DEFAULT 0,
+    rt_n INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, minute, upstream)
+  );
+  `,
 ];
 
 const current = db.prepare('PRAGMA user_version').get().user_version;

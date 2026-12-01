@@ -1,6 +1,7 @@
 import { ref, reactive, computed, watch, onMounted } from '/vendor/vue.js';
 import { store, http, toast, openDialog, confirmBox, runJob } from '../lib.js';
 import { HealthPill, Ago } from '../components.js';
+import { LbExplorer } from '../lbexplorer.js';
 
 const STATE = {
   active: ['badge-green', 'Gets visitors'],
@@ -12,7 +13,7 @@ const STATE = {
 export const TrafficTab = {
   props: { project: Object },
   emits: ['reload'],
-  components: { HealthPill, Ago },
+  components: { HealthPill, Ago, LbExplorer },
   setup(props, { emit }) {
     const info = ref(null);
     const dbServers = ref([]);
@@ -112,6 +113,8 @@ export const TrafficTab = {
         </template>
       </div>
     </div>
+
+    <lb-explorer v-if="lb" :project="p" />
 
     <div class="card" v-if="lb">
       <div class="card-head"><h3>Servers in the load balancer</h3>
