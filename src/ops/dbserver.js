@@ -177,7 +177,10 @@ export async function checkSharedDb(projectId) {
       const server = getServer(d.server_id);
       conn = await connectTo(null, server);
       Object.assign(row, await appDbHosts(null, conn, server, d));
-      row.state = !row.db ? 'unknown' : row.db === shared.host && (!shared.redis || !row.redis || row.redis === shared.host) ? 'ok' : 'wrong';
+      // Only the database decides ok/wrong. A server that can't reach the shared Redis keeps its own (sessions and
+      // cache are then not shared) — that is a note, not "writes go to an unbacked-up database".
+      row.state = !row.db ? 'unknown' : row.db === shared.host ? 'ok' : 'wrong';
+      row.own_redis = row.state === 'ok' && !!shared.redis && !!row.redis && row.redis !== shared.host;
     } catch (e) {
       Object.assign(row, { state: 'unknown', how: e.message });
     } finally {

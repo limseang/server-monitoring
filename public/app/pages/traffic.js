@@ -85,6 +85,7 @@ export const TrafficTab = {
     // App servers whose app does NOT use the shared database (last check, by the monitor or the button).
     const dbCheck = computed(() => p.value.shared_db?.check || null);
     const notConnected = computed(() => (dbCheck.value?.servers || []).filter((s) => s.state === 'wrong'));
+    const ownRedis = computed(() => (dbCheck.value?.servers || []).filter((s) => s.own_redis));
     const checking = ref(false);
     async function checkDb() {
       checking.value = true;
@@ -99,7 +100,7 @@ export const TrafficTab = {
         checking.value = false;
       }
     }
-    return { p, info, dbServers, f, weights, lb, hasDb, STATE, cfHealth, enable, setupDb, scaleOut, drain, add, setWeight, moveDb, turnOff, saveDrain, backupShared, reapplyFirewall, notAllowed, dbCheck, notConnected, checking, checkDb };
+    return { p, info, dbServers, f, weights, lb, hasDb, STATE, cfHealth, enable, setupDb, scaleOut, drain, add, setWeight, moveDb, turnOff, saveDrain, backupShared, reapplyFirewall, notAllowed, dbCheck, notConnected, checking, checkDb, ownRedis };
   },
   template: `
   <div class="stack">
@@ -166,10 +167,11 @@ export const TrafficTab = {
             <div><span>Redis</span><span>{{ p.shared_db.redis ? 'sessions + cache' : 'not used' }}</span></div>
             <div><span>Allowed</span><span class="mono small">{{ info.db_server.allowed.join(', ') }}</span></div>
             <div><span>Apps connected</span><span v-if="dbCheck" class="small">
-              <span v-for="s in dbCheck.servers" :key="s.deployment_id" class="badge" style="margin-right:4px" :class="{ ok: 'badge-green', wrong: 'badge-red', unknown: 'badge-gray' }[s.state]" :title="s.db ? s.server_name + ' uses ' + s.db + ' (' + s.how + ')' : s.how">{{ s.server_name }}: {{ s.state === 'ok' ? '✓' : s.state === 'wrong' ? s.db : '?' }}</span>
+              <span v-for="s in dbCheck.servers" :key="s.deployment_id" class="badge" style="margin-right:4px" :class="{ ok: 'badge-green', wrong: 'badge-red', unknown: 'badge-gray' }[s.state]" :title="s.db ? s.server_name + ' uses ' + s.db + ' (' + s.how + ')' : s.how">{{ s.server_name }}: {{ s.state === 'ok' ? (s.own_redis ? '✓ own Redis' : '✓') : s.state === 'wrong' ? s.db : '?' }}</span>
               <span class="muted">checked <ago :at="dbCheck.at" /></span></span><span v-else class="muted small">not checked yet</span></div>
           </div>
           <div v-if="notConnected.length" class="alert alert-error"><span class="alert-icon">✖</span><span><b>{{ notConnected.map(s => s.server_name).join(', ') }} {{ notConnected.length > 1 ? 'are' : 'is' }} not using the shared database</b> — the app there connects to {{ notConnected.map(s => s.db).join(', ') }} instead of {{ p.shared_db.host }}. Its writes go to a local database that the backups here don't cover. Usually another env file wins over .env (e.g. docker-compose <span class="mono">env_file: [./.env, ../project/.env]</span>) — set DB_HOST / REDIS_HOST to {{ p.shared_db.host }} there and recreate the containers (<span class="mono">docker compose up -d --force-recreate</span>).</span></div>
+          <div v-if="ownRedis.length" class="alert alert-warn"><span class="alert-icon">⚠</span><span>{{ ownRedis.map(s => s.server_name).join(', ') }} {{ ownRedis.length > 1 ? 'use' : 'uses' }} the shared database but {{ ownRedis.length > 1 ? 'their' : 'its' }} own Redis ({{ ownRedis.map(s => s.redis).join(', ') }}), so sessions and cache are not shared: people may have to log in again when traffic moves between servers. To share it, open Redis port {{ info.db_server.redis_port || 6379 }} to {{ ownRedis.length > 1 ? 'these servers' : 'this server' }} in the database server's cloud/provider firewall, then use "Check DB link".</span></div>
           <div v-if="notAllowed.length" class="alert alert-warn"><span class="alert-icon">⚠</span><span>{{ notAllowed.map(d => d.server_name + ' (' + d.server_ip + ')').join(', ') }} {{ notAllowed.length > 1 ? 'are' : 'is' }} not on the database allow-list, so {{ notAllowed.length > 1 ? 'they' : 'it' }} can't connect. Switchboard fixes this within a few minutes, or use "Re-apply allow-list".</span></div>
           <div class="row gap-8 wrap"><button class="btn btn-sm" @click="backupShared">Back up now</button>
             <button class="admin-only btn btn-sm" @click="reapplyFirewall" title="Write the firewall on the database server again with every app server of its projects">Re-apply allow-list</button>
