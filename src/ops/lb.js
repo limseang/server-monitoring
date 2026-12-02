@@ -18,6 +18,7 @@ import { connectTo } from './remote.js';
 import { pointDnsTo, refreshDnsState } from './dns.js';
 import { applyCloudflare, cloudflareHealth, removeCloudflare } from '../lb/cloudflare.js';
 import { ensureNginx, applyNginx, removeNginx, inRotation } from '../lb/nginx.js';
+import { ensureDbAllowed } from './dbserver.js';
 
 export const lbConfig = (p) => parseJSON(p?.lb_config, {}) || {};
 export const lbRuntime = (p) => parseJSON(p?.lb_state, {}) || {};
@@ -124,6 +125,7 @@ function mustMember(project, id) {
 export async function addMember(ctx, projectId, depId, { force = false } = {}) {
   const project = getProject(projectId);
   const dep = mustMember(project, depId);
+  await ensureDbAllowed(ctx, projectId); // a server added any other way than "Add server" may not be on the DB allow-list yet
   ctx.step(`Health check ${dep.server_name} directly at ${dep.server_ip}`);
   const h = await healthy(ctx, project, dep);
   if (h.ok) ctx.log(`Healthy — HTTP ${h.code} in ${h.ms} ms`);
@@ -221,6 +223,7 @@ export async function enableLb(ctx, projectId, opts) {
     if (!lb) throw new Error('Choose the server that will run nginx as the load balancer');
     if (deps.some((d) => d.server_id === lb.id)) ctx.warn(`${lb.name} is also an app server of this project — fine for testing, but a separate small server is safer`);
   }
+  await ensureDbAllowed(ctx, projectId);
   ctx.step('Health check the servers that will get visitors');
   for (const id of ids) {
     const d = mustMember(project, id);

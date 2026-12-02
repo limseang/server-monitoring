@@ -162,7 +162,7 @@ export const ScaleOutDialog = {
       <div><div class="label mb-8">What will happen</div><ol class="steps">
         <li v-if="f.clone">Clone {{ (actives.find(d => d.id === f.source) || {}).server_name }} → {{ target ? target.name : 'the new server' }}</li>
         <li v-if="!existing">Add it to {{ p.name }}</li>
-        <li v-if="p.db_server_id">Allow it through the database firewall</li>
+        <li v-if="p.db_server_id">Allow it through the database firewall (also done when a server joins the project any other way)</li>
         <li>Health check it directly</li>
         <li>Put it in the load balancer — visitors are spread over one more server</li>
       </ol></div>

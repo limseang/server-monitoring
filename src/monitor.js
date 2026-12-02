@@ -25,6 +25,7 @@ import { cleanupLocal } from './ops/backupstore.js';
 import { getSchedules, scheduledCleanup } from './ops/cleanup.js';
 import { humanDuration, isoAgo } from './util.js';
 import { checkBilling } from './billing.js';
+import { sweepSharedDbs } from './ops/dbserver.js';
 
 /* ============================== HEALTH CHECKS ============================== */
 
@@ -545,6 +546,7 @@ export function startMonitor() {
   loop('ci', () => 60, pollAllCi, 20000); // GitHub Actions results + pull request previews
   loop('held', () => 30, runDueHeld, 30000); // deploys that wait for their time (e.g. the live server at night)
   loop('traffic', () => 60, collectAllTraffic, 25000);
+  loop('shared-db', () => 60, sweepSharedDbs, 40000); // DB allow-list covers every app server; apps really use the shared DB
   loop('billing', () => 3600, () => checkBilling(), 50000); // server payment reminders (each sent once per due date)
   loop('backup-store', () => 600, () => cleanupLocal(), 45000); // S3: retry failed uploads, remove local copies that are in S3 // nginx access logs → Traffic tab + unusual-activity alerts
   startCiPulse(8000); // which servers get code from Git right now (home screen animation)

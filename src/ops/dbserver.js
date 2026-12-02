@@ -7,14 +7,22 @@
  * iptables allow-list so only your app servers can connect.
  *
  * Move: dump the project's database from the live server → import on the DB server →
- * verify → rewrite each app's .env (backup kept) → restart → health check. Any failure
- * after the .env change puts the old .env back.
+ * verify → rewrite every env file that feeds each app (compose env_file + .env, backups kept) →
+ * recreate the containers → check inside the app that it really uses the DB server → health check.
+ * Any failure after the .env change puts the old files back.
+ *
+ * The allow-list follows the project: whenever a server joins a project that uses a DB server,
+ * it is added (right away from the API / load balancer, and by the monitor as a safety net).
  */
 import crypto from 'node:crypto';
+import path from 'node:path';
+import YAML from 'yaml';
 import { encrypt, decrypt } from '../crypto.js';
 import { all, get, insert, update, now } from '../db.js';
 import { getServer, getProject, getDeployment, deploymentsOf, parseJSON } from '../models.js';
 import { probe } from '../health.js';
+import { enqueue } from '../jobs.js';
+import { alert } from '../events.js';
 import { sleep } from '../util.js';
 import { connectTo, runRemote, asRoot, dockerBin, shq } from './remote.js';
 import { ensureDocker } from './clone.js';
@@ -115,6 +123,96 @@ export async function refreshDbFirewall(ctx, dbsId, extraServerIds = []) {
   }
 }
 
+/** App-server IPs of this DB server's projects that the allow-list does not have yet. */
+export function missingFromAllowList(dbsId) {
+  const dbs = getDbServer(dbsId);
+  if (!dbs) return [];
+  const allowed = new Set(parseJSON(dbs.allowed, []));
+  return appServerIps(dbs.id).filter((ip) => /^[0-9.]+$/.test(ip) && !allowed.has(ip));
+}
+
+/** Before a server of a shared-database project gets visitors: make sure it may connect. */
+export async function ensureDbAllowed(ctx, projectId) {
+  const project = getProject(projectId);
+  if (!project?.db_server_id || !getDbServer(project.db_server_id)) return;
+  const missing = missingFromAllowList(project.db_server_id);
+  if (!missing.length) return;
+  ctx?.step(`Let ${missing.join(', ')} through the database firewall`);
+  await refreshDbFirewall(ctx, project.db_server_id);
+}
+
+/** A server was added to a project (any way): queue the allow-list update when it is missing. */
+export function queueDbFirewall(projectId, user, { always = false } = {}) {
+  const project = getProject(projectId);
+  return project?.db_server_id ? queueDbFirewallFor(project.db_server_id, user, { always }) : null;
+}
+
+function queueDbFirewallFor(dbsId, user, { always = false } = {}) {
+  const dbs = getDbServer(dbsId);
+  if (!dbs || dbs.status !== 'ready') return null;
+  if (!always && !missingFromAllowList(dbs.id).length) return null;
+  if (!always && get("SELECT 1 AS x FROM jobs WHERE type = 'db-firewall' AND status IN ('queued', 'running') AND params LIKE ?", `%"db_server":${dbs.id}%`)) return null;
+  const server = getServer(dbs.server_id);
+  return enqueue({ type: 'db-firewall', title: `Update the database firewall on ${server?.name}`, serverId: dbs.server_id, params: { db_server: dbs.id }, user });
+}
+
+/**
+ * Is every app server really using the shared database? (A .env that loses to another env file keeps an app
+ * on its old local database — then it writes to a database nobody backs up.)
+ */
+export async function checkSharedDb(projectId) {
+  const project = getProject(projectId);
+  const shared = parseJSON(project?.shared_db, null);
+  if (!shared || !project.db_server_id) return null;
+  const servers = [];
+  for (const d of deploymentsOf(projectId)) {
+    const row = { deployment_id: d.id, server_name: d.server_name, db: '', redis: '', how: '' };
+    if (!d.app_container) {
+      servers.push({ ...row, state: 'unknown', how: 'no app container set' });
+      continue;
+    }
+    let conn;
+    try {
+      const server = getServer(d.server_id);
+      conn = await connectTo(null, server);
+      Object.assign(row, await appDbHosts(null, conn, server, d));
+      row.state = !row.db ? 'unknown' : row.db === shared.host && (!shared.redis || !row.redis || row.redis === shared.host) ? 'ok' : 'wrong';
+    } catch (e) {
+      Object.assign(row, { state: 'unknown', how: e.message });
+    } finally {
+      conn?.end();
+    }
+    servers.push(row);
+  }
+  const cur = parseJSON(getProject(projectId).shared_db, {});
+  update('projects', projectId, { shared_db: JSON.stringify({ ...cur, check: { at: now(), servers } }) });
+  return servers;
+}
+
+/** Monitor: allow-lists that miss an app server → fix; every 30 min, check what each app really connects to. */
+const lastCheck = new Map();
+const lastFix = new Map(); // at most every 10 min per DB server, so an unreachable one doesn't get a failing job every minute
+export async function sweepSharedDbs() {
+  for (const dbs of all("SELECT id FROM db_servers WHERE status = 'ready'")) {
+    if (Date.now() - (lastFix.get(dbs.id) || 0) < 10 * 60e3) continue;
+    try {
+      if (queueDbFirewallFor(dbs.id, 'auto')) lastFix.set(dbs.id, Date.now());
+    } catch (e) {
+      console.error('[db-firewall]', e.message);
+    }
+  }
+  for (const p of all('SELECT id, name, shared_db FROM projects WHERE db_server_id IS NOT NULL')) {
+    if (Date.now() - (lastCheck.get(p.id) || 0) < 30 * 60e3) continue;
+    lastCheck.set(p.id, Date.now());
+    const before = new Set((parseJSON(p.shared_db, {})?.check?.servers || []).filter((s) => s.state === 'wrong').map((s) => s.server_name));
+    const rows = await checkSharedDb(p.id).catch((e) => console.error('[shared-db]', e.message));
+    const wrong = (rows || []).filter((s) => s.state === 'wrong' && !before.has(s.server_name));
+    if (wrong.length) {
+      alert('error', `${p.name}: ${wrong.map((s) => `${s.server_name} uses the database at ${s.db}`).join(', ')} — NOT the shared database server. Its data is not backed up there.`, { projectId: p.id, link: `#/projects/${p.id}` });
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ setup */
 
 export async function setupDbServer(ctx, p) {
@@ -206,33 +304,143 @@ ${redis ? '  redis: {}\n' : ''}`;
 
 /* ------------------------------------------------------------------ move */
 
-/** Write KEY=value lines into an .env file (replace or append), keeping a backup. */
-const ENV_EDIT = (file) => `f=${shq(file)}
+/** Write KEY=value lines into an .env file (replace, and append the missing ones when `append`), keeping a backup. */
+const ENV_EDIT = (file, append = true) => `f=${shq(file)}
 [ -f "$f" ] || { echo "no .env file at $f" >&2; exit 3; }
 cp -p "$f" "$f.switchboard-bak"
 t=$(mktemp); cat > "$t"
-awk 'NR==FNR { i=index($0,"="); if (i>1) { k=substr($0,1,i-1); v[k]=$0 } next }
+awk -v append=${append ? 1 : 0} 'NR==FNR { i=index($0,"="); if (i>1) { k=substr($0,1,i-1); v[k]=$0 } next }
      { line=$0; for (k in v) if (index(line, k "=")==1) { print v[k]; seen[k]=1; next } print line }
-     END { for (k in v) if (!(k in seen)) print v[k] }' "$t" "$f" > "$t.out" && cat "$t.out" > "$f"
+     END { if (append) for (k in v) if (!(k in seen)) print v[k] }' "$t" "$f" > "$t.out" && cat "$t.out" > "$f"
 rm -f "$t" "$t.out"`;
 
 const ENV_RESTORE = (file) => `f=${shq(file)}; [ -f "$f.switchboard-bak" ] && cat "$f.switchboard-bak" > "$f"`;
 
-async function restartApp(ctx, conn, server, dep) {
-  const D = dockerBin(server);
+/**
+ * Where the app container gets its settings from. With Docker Compose that is every `env_file:` of its
+ * service (in order — a later file wins over an earlier one, e.g. Laravel's `[./.env, ../project/.env]`),
+ * the project folder's .env (used for ${VARS} in the compose file), and <app_dir>/.env (read by the app itself).
+ */
+export async function appEnvInfo(ctx, conn, server, dep) {
+  const info = { compose: null, envFiles: [], hardcoded: [] };
   if (dep.app_container) {
+    const r = await runRemote(ctx, conn, `${dockerBin(server)} inspect -f '{{json .Config.Labels}}' ${shq(dep.app_container)} 2>/dev/null`, { quiet: true, okCodes: [0, 1] });
+    const labels = parseJSON(r.stdout.trim(), {}) || {};
+    const files = String(labels['com.docker.compose.project.config_files'] || '').split(',').filter((f) => f.startsWith('/'));
+    const service = labels['com.docker.compose.service'];
+    const project = labels['com.docker.compose.project'];
+    if (files.length && service && project) {
+      // With several compose files, relative paths are relative to the project folder (the first file's folder).
+      const wd = labels['com.docker.compose.project.working_dir'] || path.posix.dirname(files[0]);
+      info.compose = { files, wd, service, project };
+      for (const f of files) {
+        const txt = (await runRemote(ctx, conn, asRoot(server, `cat ${shq(f)}`), { quiet: true, okCodes: [0, 1] })).stdout;
+        let svc;
+        try {
+          svc = YAML.parse(txt)?.services?.[service];
+        } catch {
+          ctx?.warn(`${dep.server_name}: could not read ${f}`);
+        }
+        if (!svc) continue;
+        const list = svc.env_file == null ? [] : Array.isArray(svc.env_file) ? svc.env_file : [svc.env_file];
+        for (const e of list) {
+          const p = typeof e === 'string' ? e : e?.path;
+          if (typeof p === 'string' && p) info.envFiles.push(path.posix.resolve(wd, p));
+        }
+        const env = svc.environment;
+        for (const k of ['DB_HOST', 'REDIS_HOST']) {
+          const v = Array.isArray(env) ? env.find((x) => String(x).startsWith(`${k}=`))?.slice(k.length + 1) : env?.[k];
+          if (v != null && !String(v).includes('$')) info.hardcoded.push(`${k}: ${v}`);
+        }
+      }
+    }
+  }
+  return info;
+}
+
+/** The files to change: [{ file, append }]. Keys are added (when missing) to the env_file that wins and to <app_dir>/.env. */
+async function envTargets(ctx, conn, server, dep, info) {
+  const wanted = [...info.envFiles];
+  if (info.compose) wanted.push(`${info.compose.wd}/.env`);
+  if (dep.app_dir) wanted.push(`${dep.app_dir}/.env`);
+  const uniq = [...new Set(wanted)];
+  if (!uniq.length) return [];
+  const r = await runRemote(ctx, conn, asRoot(server, `for f in ${uniq.map(shq).join(' ')}; do [ -f "$f" ] && printf '%s\\n' "$f"; done; true`), { quiet: true });
+  const exists = new Set(r.stdout.split('\n').map((l) => l.trim()).filter(Boolean));
+  const winner = [...info.envFiles].reverse().find((f) => exists.has(f));
+  return uniq.filter((f) => exists.has(f)).map((file) => ({ file, append: file === winner || file === `${dep.app_dir}/.env` }));
+}
+
+/**
+ * Make the app read its settings again. A restart does NOT reread env_file — Compose containers are recreated
+ * (`up -d --force-recreate`, only the services running now, never the local database).
+ */
+async function recreateApp(ctx, conn, server, dep, info) {
+  const D = dockerBin(server);
+  if (!dep.app_container) {
+    ctx?.warn(`${dep.server_name}: no app container — restart the app yourself so it reads the new .env (e.g. pm2 reload all)`);
+    return;
+  }
+  const c = info.compose;
+  if (c) {
+    const ps = await runRemote(ctx, conn, `${D} ps --filter ${shq(`label=com.docker.compose.project=${c.project}`)} --format '{{.Label "com.docker.compose.service"}} {{.Names}}'`, { quiet: true });
+    const services = new Set([c.service]);
+    for (const line of ps.stdout.split('\n')) {
+      const [svc, name] = line.trim().split(/\s+/);
+      if (svc && name && name !== dep.db_container) services.add(svc);
+    }
     await runRemote(
       ctx,
       conn,
-      `${D} exec ${shq(dep.app_container)} sh -c '[ -f bootstrap/cache/config.php ] && php artisan config:cache >/dev/null 2>&1; true'; ` +
-        `p=$(${D} inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' ${shq(dep.app_container)} 2>/dev/null); ` +
-        `if [ -n "$p" ]; then ${D} ps -q --filter "label=com.docker.compose.project=$p" | while read -r c; do n=$(${D} inspect -f '{{.Name}}' "$c" | tr -d /); [ "$n" = ${shq(dep.db_container || '-')} ] || ${D} restart "$c" >/dev/null; done; else ${D} restart ${shq(dep.app_container)} >/dev/null; fi`,
-      { quiet: true, timeout: 300000 },
+      `${D} compose -p ${shq(c.project)} --project-directory ${shq(c.wd)} ${c.files.map((f) => `-f ${shq(f)}`).join(' ')} up -d --force-recreate --no-deps ${[...services].map(shq).join(' ')}`,
+      { quiet: true, timeout: 600000 },
     );
-    ctx.log(`${dep.server_name}: app restarted`);
+    ctx?.log(`${dep.server_name}: recreated ${[...services].join(', ')} (so they read the new settings)`);
   } else {
-    ctx.warn(`${dep.server_name}: no app container — restart the app yourself so it reads the new .env (e.g. pm2 reload all)`);
+    ctx?.warn(`${dep.server_name}: ${dep.app_container} was not started by Docker Compose — restarting it. If it gets its settings from "docker run --env-file", recreate it yourself.`);
+    await runRemote(ctx, conn, `${D} restart ${shq(dep.app_container)} >/dev/null`, { quiet: true, timeout: 300000 });
   }
+  // Laravel with a cached config: rebuild it from the new settings.
+  await runRemote(ctx, conn, `${D} exec ${shq(dep.app_container)} sh -c '[ -f bootstrap/cache/config.php ] && php artisan config:cache >/dev/null 2>&1; true'`, { quiet: true, okCodes: [0, 1, 126, 127], timeout: 120000 });
+}
+
+/** Asks the running app which database / Redis host it really uses (Laravel config, else the container's env). */
+const HOST_PROBE = `for d in "$PWD" /var/www/html /var/www /app /srv/app; do [ -f "$d/artisan" ] && { cd "$d"; break; }; done
+if [ -f artisan ] && command -v php >/dev/null 2>&1; then
+php 2>/dev/null <<'PHP' || true
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap();
+$c = config('database.default');
+$h = config("database.connections.$c.host");
+echo "\\nlaravel|", is_array($h) ? implode(',', $h) : $h, '|', config('database.redis.default.host'), "\\n";
+PHP
+fi
+echo "env|$(printenv DB_HOST)|$(printenv REDIS_HOST)"
+`;
+
+export async function appDbHosts(ctx, conn, server, dep) {
+  if (!dep.app_container) return { db: '', redis: '', how: 'no app container' };
+  const r = await runRemote(ctx, conn, `${dockerBin(server)} exec -i ${shq(dep.app_container)} sh -s`, { stdin: HOST_PROBE, quiet: true, okCodes: [0, 1, 2, 126, 127], timeout: 60000 });
+  const lines = r.stdout.split('\n').map((l) => l.trim());
+  const pick = (tag) => lines.filter((l) => l.startsWith(`${tag}|`)).pop()?.split('|');
+  const lv = pick('laravel');
+  if (lv?.[1]) return { db: lv[1], redis: lv[2] || '', how: 'Laravel config' };
+  const ev = pick('env');
+  if (ev?.[1]) return { db: ev[1], redis: ev[2] || '', how: 'container environment' };
+  return { db: '', redis: '', how: r.code ? `could not run a check in ${dep.app_container}` : 'not found' };
+}
+
+/** Wait a little for the recreated container, then read its hosts. */
+async function hostsAfterRestart(ctx, conn, server, dep) {
+  let h = { db: '', redis: '' };
+  for (let i = 0; i < 10; i++) {
+    h = await appDbHosts(ctx, conn, server, dep).catch((e) => ({ db: '', redis: '', how: e.message }));
+    if (h.db) break;
+    await sleep(2000);
+  }
+  return h;
 }
 
 export async function moveDatabase(ctx, projectId, p) {
@@ -309,17 +517,40 @@ export async function moveDatabase(ctx, projectId, p) {
     if (dbs.redis && p.redis !== false) {
       env.push(`REDIS_HOST=${dbs.bind_ip}`, `REDIS_PORT=${dbs.redis_port}`, `REDIS_PASSWORD=${decrypt(dbs.redis_password)}`, 'SESSION_DRIVER=redis', 'CACHE_STORE=redis', 'CACHE_DRIVER=redis');
     }
+    const redisMoved = !!(dbs.redis && p.redis !== false);
+    const checks = [];
     for (const d of deps) {
-      if (!d.app_dir) {
-        ctx.warn(`${d.server_name}: no app folder set — update its .env by hand: ${env.map((l) => l.split('=')[0]).join(', ')}`);
-        continue;
-      }
-      ctx.step(`Point ${d.server_name} at the database server (${d.app_dir}/.env, old one kept as .env.switchboard-bak)`);
       const conn = await connFor(d);
       const server = getServer(d.server_id);
-      await runRemote(ctx, conn, asRoot(server, ENV_EDIT(`${d.app_dir}/.env`)), { stdin: `${env.join('\n')}\n`, quiet: true });
-      edited.push(d);
-      await restartApp(ctx, conn, server, d);
+      const info = await appEnvInfo(ctx, conn, server, d);
+      const files = await envTargets(ctx, conn, server, d, info);
+      if (!files.length) {
+        if (d.app_dir) throw new Error(`${d.server_name}: no .env file at ${d.app_dir}/.env${info.compose ? ' and no env_file in docker-compose' : ''}`);
+        ctx.warn(`${d.server_name}: no app folder set and no env_file found — update its settings by hand: ${env.map((l) => l.split('=')[0]).join(', ')}`);
+        continue;
+      }
+      ctx.step(`Point ${d.server_name} at the database server (${files.map((f) => f.file).join(', ')} — old ones kept as .switchboard-bak)`);
+      const rec = { d, info, files: [] };
+      edited.push(rec);
+      for (const f of files) {
+        await runRemote(ctx, conn, asRoot(server, ENV_EDIT(f.file, f.append)), { stdin: `${env.join('\n')}\n`, quiet: true });
+        rec.files.push(f.file);
+        ctx.log(`${d.server_name}: ${f.file} updated`);
+      }
+      await recreateApp(ctx, conn, server, d, info);
+      // Check inside the app what it really connects to now (a later env_file or a hard-coded "environment:" would win).
+      const h = await hostsAfterRestart(ctx, conn, server, d);
+      const want = dbs.bind_ip;
+      if (!h.db) {
+        ctx.warn(`${d.server_name}: could not read the database host inside the app (${h.how}) — make sure it uses ${want}`);
+      } else if (h.db !== want || (redisMoved && h.redis && h.redis !== want)) {
+        const what = h.db !== want ? `the database at "${h.db}"` : `Redis at "${h.redis}"`;
+        throw new Error(
+          `${d.server_name}: after the change the app still uses ${what}, not ${want} (${h.how})` +
+            (info.hardcoded.length ? ` — docker-compose sets ${info.hardcoded.join(', ')} under "environment:"; change that first` : ' — another env file or setting wins over the one Switchboard changed'),
+        );
+      } else ctx.log(`${d.server_name}: the app now connects to ${want} ✓ (${h.how})`);
+      checks.push({ deployment_id: d.id, server_name: d.server_name, db: h.db, redis: h.redis, how: h.how, state: h.db ? 'ok' : 'unknown' });
     }
 
     ctx.step('Health check every server with the new database');
@@ -340,21 +571,22 @@ export async function moveDatabase(ctx, projectId, p) {
 
     update('projects', projectId, {
       db_server_id: dbs.id,
-      shared_db: JSON.stringify({ name: dbName, user, password: encrypt(pw), host: dbs.bind_ip, port: dbs.port, redis: !!(dbs.redis && p.redis !== false), moved_at: now(), from: source.server_name }),
+      shared_db: JSON.stringify({ name: dbName, user, password: encrypt(pw), host: dbs.bind_ip, port: dbs.port, redis: redisMoved, moved_at: now(), from: source.server_name, check: { at: now(), servers: checks } }),
     });
     for (const d of edited) update('deployments', d.id, { shared_db_at: now(), data_at: null, data_note: 'Uses the shared database' });
     ctx.log(`Done. All servers of ${project.name} now use the database on ${dbServer.name}. The old database containers are untouched (stop them when you're sure).`);
   } catch (e) {
     if (edited.length) {
       ctx.step('Something failed — putting the old .env files back');
-      for (const d of edited) {
+      for (const { d, info, files } of edited) {
         try {
           const conn = await connFor(d);
           const server = getServer(d.server_id);
-          await runRemote(ctx, conn, asRoot(server, ENV_RESTORE(`${d.app_dir}/.env`)), { quiet: true, signal: null });
-          await restartApp(ctx, conn, server, d);
+          for (const f of files) await runRemote(ctx, conn, asRoot(server, ENV_RESTORE(f)), { quiet: true, signal: null });
+          await recreateApp(ctx, conn, server, d, info);
+          ctx.log(`${d.server_name}: old settings back (${files.join(', ')})`);
         } catch (e2) {
-          ctx.warn(`${d.server_name}: could not restore .env (${e2.message}) — copy .env.switchboard-bak back by hand!`);
+          ctx.warn(`${d.server_name}: could not restore (${e2.message}) — copy the .switchboard-bak files back by hand: ${files.join(', ')}`);
         }
       }
     }
