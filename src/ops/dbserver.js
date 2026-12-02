@@ -449,9 +449,13 @@ export async function joinSharedDb(ctx, projectId, depId) {
   ctx.step(`Let ${dep.server_name} through the database firewall`);
   await refreshDbFirewall(ctx, dbs.id, [dep.server_id]);
 
+  const isLive = project.active_deployment_id === dep.id;
+  const dbServer = getServer(dbs.server_id);
   const conn = await connectTo(ctx, server);
   const edited = [];
   let composeEnv = false;
+  let maint = false;
+  let dbConn = null;
   try {
     const before = await appDbHost(ctx, conn, server, dep);
     if (before) ctx.log(`${dep.server_name}: the app uses database host ${before} now`);
@@ -461,6 +465,22 @@ export async function joinSharedDb(ctx, projectId, depId) {
     const t = await runRemote(ctx, conn, `timeout 8 bash -c ${shq(`</dev/tcp/${host}/${port}`)} 2>&1 || timeout 8 nc -z -w 6 ${shq(host)} ${port}`, { quiet: true, okCodes: [0, 1, 2, 124, 127] });
     if (t.code !== 0) throw new Error(`${dep.server_name} can't reach the database server at ${host}:${port}. Check the database server's cloud/provider firewall too (Switchboard only manages the one on the server itself).`);
     ctx.log('Connection OK ✓');
+
+    // A standby joins the shared database only when that database really has the live data.
+    const live = isLive ? null : deploymentsOf(projectId).find((d) => d.id === project.active_deployment_id);
+    if (live) {
+      const liveServer = getServer(live.server_id);
+      const lc = await connectTo(ctx, liveServer);
+      try {
+        const lh = await appDbHost(ctx, lc, liveServer, live);
+        if (lh !== null && lh !== host) {
+          throw new Error(`The live server ${live.server_name} still uses its own database (${lh}), not the shared one — so the shared database does not have the live data. Run "Check DB link" on ${live.server_name} first: it copies its data into the shared database and switches it over.`);
+        }
+        if (lh === null) ctx.warn(`Could not read which database ${live.server_name} (live) uses — make sure it is the shared one`);
+      } finally {
+        lc.end();
+      }
+    }
 
     const env = [`DB_HOST=${host}`, `DB_PORT=${port}`, `DB_DATABASE=${shared.name}`, `DB_USERNAME=${shared.user}`, `DB_PASSWORD=${decrypt(shared.password)}`];
     if (ENGINES[dbs.engine].type === 'postgres') env.unshift('DB_CONNECTION=pgsql');
@@ -473,6 +493,36 @@ export async function joinSharedDb(ctx, projectId, depId) {
     if (before === host && env.every((l) => lines.has(l))) {
       ctx.log(`${dep.server_name} already uses the shared database — nothing to change`);
     } else {
+      if (isLive && before !== host) {
+        // The LIVE server still uses its own database: that one has the real data. Copy it into the shared
+        // database (no writes meanwhile) before pointing the app there — never switch the live site to an old copy.
+        if (before === null) throw new Error(`Can't read which database ${dep.server_name} (live) uses, so it can't be switched safely. Check its DB_HOST by hand.`);
+        requireDb(dep);
+        ctx.step(`Maintenance mode ON at ${dep.server_name} (no new writes while copying)`);
+        maint = await setMaintenance(ctx, conn, project, dep, true);
+        const target = sharedDbDep(project);
+        dbConn = await connectTo(ctx, dbServer);
+        ctx.step(`Back up the shared database on ${dbServer.name} (it gets replaced by the live data)`);
+        try {
+          const oldFile = backupFilePath(project, target, 'before-join');
+          const oldTables = await countTables(dbConn, dbServer, target);
+          const od = await dumpToFile(ctx, dbConn, dbServer, target, oldFile);
+          recordBackup(project, target, 'manual', oldFile, od.size, oldTables, `Shared database before ${dep.server_name}'s live data replaced it`);
+          ctx.log(`Kept as a backup (${oldTables} tables)`);
+        } catch (e) {
+          ctx.warn(`Could not back up the old shared database (${e.message}) — going on, the live data is what counts`);
+        }
+        ctx.step(`Copy the live data: ${dep.server_name} → ${dbServer.name}`);
+        const n0 = await countTables(conn, server, dep);
+        if (n0 === 0) throw new Error(`The database on ${dep.server_name} has 0 tables — refusing to copy an empty database`);
+        const file = backupFilePath(project, dep, 'join');
+        const d = await dumpToFile(ctx, conn, server, dep, file);
+        recordBackup(project, dep, 'manual', file, d.size, n0, `Before moving ${dep.server_name}'s data into the shared database`);
+        await importFromFile(ctx, dbConn, dbServer, target, file);
+        const n1 = await countTables(dbConn, dbServer, target);
+        if (n1 !== n0) throw new Error(`Verification failed: ${dep.server_name} has ${n0} tables, the shared database ${n1}`);
+        ctx.log(`Verified: ${n1} tables ✓ (${dep.server_name}'s own database container is left as it is)`);
+      }
       if (dep.app_container) {
         const e = await runRemote(ctx, conn, `${dockerBin(server)} exec ${shq(dep.app_container)} printenv DB_HOST`, { quiet: true, okCodes: [0, 1] });
         composeEnv = e.code === 0 && !!e.stdout.trim();
@@ -491,6 +541,10 @@ export async function joinSharedDb(ctx, projectId, depId) {
       else ctx.warn(`${dep.server_name}: could not read the app's database host (no Laravel app container?) — check it by hand`);
     }
 
+    if (maint) {
+      await setMaintenance(ctx, conn, project, dep, false, { signal: null });
+      maint = false;
+    }
     ctx.step(`Health check ${dep.server_name}`);
     let r;
     for (let i = 0; i < 10; i++) {
@@ -514,6 +568,14 @@ export async function joinSharedDb(ctx, projectId, depId) {
     }
     throw e;
   } finally {
+    if (maint) {
+      try {
+        await setMaintenance(ctx, conn, project, dep, false, { signal: null });
+      } catch (e) {
+        ctx.warn(`Could not turn maintenance off at ${dep.server_name}: ${e.message}`);
+      }
+    }
     conn.end();
+    dbConn?.end();
   }
 }
