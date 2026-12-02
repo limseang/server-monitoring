@@ -163,6 +163,37 @@ await step('Visitors are never sent to vps-new while it uses its own database', 
   await api('POST', `/projects/${project.id}/check`);
 });
 
+await step('The live server never really switched: it still uses its own database (newer data)', async () => {
+  // Like a server whose app reads another .env than the one the move edited.
+  on('vps-src', `cd /srv/shop && printf '${OWN_ENV}' > .env && docker compose up -d app >/dev/null 2>&1`);
+  for (let i = 0; i < 40 && !onOk('vps-src', 'curl -sf localhost:8080/up'); i++) await sleep(500);
+  check(on('vps-src', 'docker exec shop-app-1 printenv DB_HOST') === 'db', 'vps-src app uses its own database again');
+  on('vps-src', `docker exec shop-db-1 mysql -uroot -prootpass-c shop -e "INSERT INTO orders (user_id, product_id, qty, note) VALUES (1, 1, 1, 'written after the move')" 2>/dev/null`);
+});
+
+await step('A standby can not join while the live server is not on the shared database', async () => {
+  const { job } = await api('POST', `/projects/${project.id}/db/join`, { deployment: (await dep(S.new)).id });
+  const j = await waitJob(job, 'failed');
+  check(/still uses its own database/.test(j.error || ''), 'refused: the shared database does not have the live data');
+  check(on('vps-new', 'docker exec shop-app-1 printenv DB_HOST') === 'db', 'vps-new left unchanged');
+});
+
+await step('Check DB link on the LIVE server copies its data into the shared database first', async () => {
+  const d = await dep(S.src);
+  const { job } = await api('POST', `/projects/${project.id}/db/join`, { deployment: d.id });
+  const j = await waitJob(job);
+  check(/Copy the live data/.test(j.log) && /Verified: \d+ tables/.test(j.log), 'live data copied and verified');
+  check(/Back up the shared database/.test(j.log), 'old shared database backed up first');
+  check(on('vps-src', 'docker exec shop-app-1 printenv DB_HOST') === IP.db, 'vps-src app now uses the shared database');
+  const env = on('vps-src', 'cat /srv/shop/.env');
+  const user = env.match(/^DB_USERNAME=(.*)$/m)[1];
+  const pw = env.match(/^DB_PASSWORD=(.*)$/m)[1];
+  const n = on('vps-src', `docker exec shop-db-1 mysql -h ${IP.db} -u${user} -p${pw} -N shop -e "SELECT COUNT(*) FROM orders WHERE note='written after the move'" 2>/dev/null`);
+  const local = on('vps-src', `docker exec shop-db-1 mysql -uroot -prootpass-c -N shop -e "SELECT COUNT(*) FROM orders WHERE note='written after the move'" 2>/dev/null`);
+  check(Number(n) >= 1 && n === local, `the orders written after the move are in the shared database (${n} = ${local})`);
+  check((await proj()).active_deployment_id === d.id && (await dep(S.src)).health === 'up', 'vps-src still live and healthy');
+});
+
 await step('Join shared database: vps-new → vps-db', async () => {
   const d = await dep(S.new);
   const { job } = await api('POST', `/projects/${project.id}/db/join`, { deployment: d.id });

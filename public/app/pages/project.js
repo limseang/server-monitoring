@@ -241,7 +241,9 @@ export default {
         message:
           `Switchboard lets ${d.server_name} through the database server's firewall, tests the connection, then points the app's .env at the shared database (old .env kept as .env.switchboard-bak), restarts the app and checks which database it really uses. Anything failing puts the old .env back.\n\n` +
           (notJoined(d) ? `Data in ${d.server_name}'s own database container is NOT copied — it simply stops being used (the container is left alone).` : `If it already uses the shared database nothing is changed.`) +
-          (d.is_active ? `\n\n⚠ ${d.server_name} is LIVE: if a change is needed, its app restarts (a few seconds of errors).` : ''),
+          (d.is_active
+            ? `\n\n⚠ ${d.server_name} is LIVE. If it still uses its own database, that one has the real data: Switchboard turns on maintenance mode (about a minute per 50 MB), backs up the shared database, copies ${d.server_name}'s data into it, then switches the app over and turns maintenance off.`
+            : `\n\nOnly works once the live server uses the shared database — otherwise it stops and tells you.`),
         confirmText: notJoined(d) ? 'Join shared database' : 'Check',
         danger: d.is_active,
       });
