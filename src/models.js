@@ -19,6 +19,15 @@ export const deploymentsOf = (projectId) => all(`${DEP_SQL} WHERE d.project_id =
 export const deploymentsOnServer = (serverId) => all(`${DEP_SQL} WHERE d.server_id = ? ORDER BY d.id`, serverId);
 export const getDeployment = (id) => get(`${DEP_SQL} WHERE d.id = ?`, id);
 
+/**
+ * Why this server must not get visitors, or null: the project uses a shared database server but this
+ * server's app was never pointed at it, so it still reads and writes its own (old) database container.
+ */
+export function sharedDbProblem(project, dep) {
+  if (!project?.db_server_id || !dep || dep.db_type === 'none' || dep.shared_db_at) return null;
+  return `${dep.server_name} is not on the shared database yet — its app still uses its own database container, so visitors would see old data. Use "Join shared database" on its card first.`;
+}
+
 /** Strip secrets before sending to the browser. */
 export function serverPublic(s) {
   if (!s) return null;
