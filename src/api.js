@@ -1028,6 +1028,8 @@ api.post('/projects/:id/db/check', async (req, res) => {
   const p = mustProject(req.params.id);
   if (!p.db_server_id) throw bad('This project has no shared database');
   res.json({ servers: await checkSharedDb(p.id) });
+});
+
 api.post('/projects/:id/db/join', (req, res) => {
   const p = lbProject(req, { needLb: false });
   if (!p.db_server_id) throw bad('This project has no shared database');
