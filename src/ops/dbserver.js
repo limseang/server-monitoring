@@ -384,7 +384,7 @@ async function recreateApp(ctx, conn, server, dep, info) {
   }
   const c = info.compose;
   if (c) {
-    await composeUp(ctx, conn, server, dep, c, true);
+    await composeUp(ctx, conn, server, dep, c);
   } else {
     ctx?.warn(`${dep.server_name}: ${dep.app_container} was not started by Docker Compose — restarting it. If it gets its settings from "docker run --env-file", recreate it yourself.`);
     await runRemote(ctx, conn, `${D} restart ${shq(dep.app_container)} >/dev/null`, { quiet: true, timeout: 300000 });
@@ -630,30 +630,22 @@ async function envFilesOf(ctx, conn, server, dep) {
 }
 
 /**
- * Restart the app so it reads the new settings. When Docker Compose hands DB_HOST to the container as an
- * environment variable (env_file / environment), a restart keeps the old value — the app services must be
- * re-created with `docker compose up -d` (the project's own database container is left alone).
+ * Make the app read the new settings: Compose services are re-created (a restart keeps the old env_file values),
+ * other containers restarted. Works when the app container is stopped too (its Compose labels are still there).
  */
-async function reloadApp(ctx, conn, server, dep, composeEnv) {
-  if (!composeEnv) return restartApp(ctx, conn, server, dep);
-  const r = await runRemote(ctx, conn, `${dockerBin(server)} inspect -f '{{json .Config.Labels}}' ${shq(dep.app_container)}`, { quiet: true });
-  const l = parseJSON(r.stdout.trim(), {}) || {};
-  const files = String(l['com.docker.compose.project.config_files'] || '').split(',').filter(Boolean);
-  const project = l['com.docker.compose.project'];
-  const wd = l['com.docker.compose.project.working_dir'];
-  if (!project || !wd) throw new Error(`${dep.server_name}: ${dep.app_container} was not started by Docker Compose`);
-  await composeUp(ctx, conn, server, dep, { project, wd, files, service: l['com.docker.compose.service'] }, false);
+async function reloadApp(ctx, conn, server, dep) {
+  await recreateApp(ctx, conn, server, dep, await appEnvInfo(ctx, conn, server, dep));
 }
 
 /**
  * `docker compose up -d --no-deps` for the app services that run now — never the project's own database or
  * Redis (see servicesToRecreate): they keep running untouched, so the app's depends_on conditions still hold.
  */
-async function composeUp(ctx, conn, server, dep, c, force) {
+async function composeUp(ctx, conn, server, dep, c) {
   const D = dockerBin(server);
   const ps = await runRemote(ctx, conn, `${D} ps --filter ${shq(`label=com.docker.compose.project=${c.project}`)} --format '{{.Label "com.docker.compose.service"}} {{.Names}} {{.Image}}'`, { quiet: true });
   const services = servicesToRecreate(ps.stdout, c.service, dep.db_container);
-  const args = `-p ${shq(c.project)} --project-directory ${shq(c.wd)} ${c.files.map((f) => `-f ${shq(f)}`).join(' ')} up -d ${force ? '--force-recreate ' : ''}--no-deps ${services.map(shq).join(' ')}`;
+  const args = `-p ${shq(c.project)} --project-directory ${shq(c.wd)} ${c.files.map((f) => `-f ${shq(f)}`).join(' ')} up -d --force-recreate --no-deps ${services.map(shq).join(' ')}`;
   await runRemote(ctx, conn, `cd ${shq(c.wd)} && if ${D} compose version >/dev/null 2>&1; then ${D} compose ${args}; else docker-compose ${args}; fi`, { quiet: true, timeout: 600000 });
   ctx?.log(`${dep.server_name}: re-created ${services.join(', ')} so they read the new settings (database/Redis containers left running)`);
 }
@@ -682,7 +674,6 @@ export async function joinSharedDb(ctx, projectId, depId) {
   const dbServer = getServer(dbs.server_id);
   const conn = await connectTo(ctx, server);
   const edited = [];
-  let composeEnv = false;
   let maint = false;
   let dbConn = null;
   try {
@@ -752,16 +743,12 @@ export async function joinSharedDb(ctx, projectId, depId) {
         if (n1 !== n0) throw new Error(`Verification failed: ${dep.server_name} has ${n0} tables, the shared database ${n1}`);
         ctx.log(`Verified: ${n1} tables ✓ (${dep.server_name}'s own database container is left as it is)`);
       }
-      if (dep.app_container) {
-        const e = await runRemote(ctx, conn, `${dockerBin(server)} exec ${shq(dep.app_container)} printenv DB_HOST`, { quiet: true, okCodes: [0, 1] });
-        composeEnv = e.code === 0 && !!e.stdout.trim();
-      }
       for (const f of await envFilesOf(ctx, conn, server, dep)) {
         ctx.step(`Point ${dep.server_name} at the database server (${f}, old one kept as .env.switchboard-bak)`);
         await runRemote(ctx, conn, asRoot(server, ENV_EDIT(f)), { stdin: `${env.join('\n')}\n`, quiet: true });
         edited.push(f);
       }
-      await reloadApp(ctx, conn, server, dep, composeEnv);
+      await reloadApp(ctx, conn, server, dep);
       const after = await appDbHost(ctx, conn, server, dep);
       if (after !== null && after !== host) {
         throw new Error(`${dep.server_name}: after the change the app still uses database host "${after}" — its settings come from somewhere else (check docker-compose.yml "environment:" for DB_HOST)`);
@@ -790,7 +777,7 @@ export async function joinSharedDb(ctx, projectId, depId) {
       ctx.step('Something failed — putting the old .env files back');
       try {
         for (const f of edited) await runRemote(ctx, conn, asRoot(server, ENV_RESTORE(f)), { quiet: true, signal: null });
-        await reloadApp(ctx, conn, server, dep, composeEnv);
+        await reloadApp(ctx, conn, server, dep);
       } catch (e2) {
         ctx.warn(`${dep.server_name}: could not restore .env (${e2.message}) — copy .env.switchboard-bak back by hand!`);
       }
