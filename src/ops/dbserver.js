@@ -19,7 +19,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { encrypt, decrypt } from '../crypto.js';
 import { all, get, insert, update, now } from '../db.js';
-import { getServer, getProject, deploymentsOf, parseJSON } from '../models.js';
+import { getServer, getProject, getDeployment, deploymentsOf, parseJSON } from '../models.js';
 import { probe } from '../health.js';
 import { enqueue } from '../jobs.js';
 import { alert } from '../events.js';
@@ -573,6 +573,7 @@ export async function moveDatabase(ctx, projectId, p) {
       db_server_id: dbs.id,
       shared_db: JSON.stringify({ name: dbName, user, password: encrypt(pw), host: dbs.bind_ip, port: dbs.port, redis: redisMoved, moved_at: now(), from: source.server_name, check: { at: now(), servers: checks } }),
     });
+    for (const d of edited) update('deployments', d.id, { shared_db_at: now(), data_at: null, data_note: 'Uses the shared database' });
     ctx.log(`Done. All servers of ${project.name} now use the database on ${dbServer.name}. The old database containers are untouched (stop them when you're sure).`);
   } catch (e) {
     if (edited.length) {
@@ -601,5 +602,212 @@ export async function moveDatabase(ctx, projectId, p) {
     srcConn.end();
     dbConn?.end();
     for (const c of conns.values()) c.end();
+  }
+}
+
+/* ------------------------------------------------------------------ join */
+
+/** The DB host the Laravel app really uses right now (from its loaded config), or null if it can't be read. */
+async function appDbHost(ctx, conn, server, dep) {
+  if (!dep.app_container) return null;
+  const php = `echo "SBHOST=".config("database.connections.".config("database.default").".host");`;
+  const r = await runRemote(ctx, conn, `${dockerBin(server)} exec ${shq(dep.app_container)} php artisan tinker --execute=${shq(php)}`, { quiet: true, timeout: 90000, okCodes: [0, 1, 126, 127, 255] });
+  const m = /SBHOST=(\S*)/.exec(r.stdout || '');
+  if (m) return m[1];
+  // Not Laravel: the container's own DB_HOST, when Docker Compose passes one in.
+  const e = await runRemote(ctx, conn, `${dockerBin(server)} exec ${shq(dep.app_container)} printenv DB_HOST`, { quiet: true, okCodes: [0, 1, 126, 127] });
+  return e.code === 0 && e.stdout.trim() ? e.stdout.trim() : null;
+}
+
+/**
+ * Every .env that can feed the app: the one in the app folder (Docker Compose reads it, maybe as env_file)
+ * and the Laravel .env the app container sees through its mount, when that is a different file on the host.
+ */
+async function envFilesOf(ctx, conn, server, dep) {
+  const files = [`${dep.app_dir}/.env`];
+  if (!dep.app_container) return files;
+  const r = await runRemote(ctx, conn, `${dockerBin(server)} inspect -f '{{.Config.WorkingDir}}|{{range .Mounts}}{{.Source}}=>{{.Destination}};{{end}}' ${shq(dep.app_container)}`, { quiet: true, okCodes: [0, 1] });
+  const [wd, mounts = ''] = (r.stdout || '').trim().split('|');
+  if (!wd) return files;
+  for (const m of mounts.split(';').filter(Boolean)) {
+    const [src, dst] = m.split('=>');
+    if (src && dst && (wd === dst || wd.startsWith(`${dst.replace(/\/$/, '')}/`))) {
+      const f = `${src.replace(/\/$/, '')}${wd.slice(dst.replace(/\/$/, '').length)}/.env`.replace(/\/+/g, '/');
+      const ok = await runRemote(ctx, conn, asRoot(server, `test -f ${shq(f)}`), { quiet: true, okCodes: [0, 1] });
+      if (ok.code === 0 && !files.includes(f)) files.push(f);
+    }
+  }
+  return files;
+}
+
+/**
+ * Restart the app so it reads the new settings. When Docker Compose hands DB_HOST to the container as an
+ * environment variable (env_file / environment), a restart keeps the old value — the app services must be
+ * re-created with `docker compose up -d` (the project's own database container is left alone).
+ */
+async function reloadApp(ctx, conn, server, dep, composeEnv) {
+  if (!composeEnv) return restartApp(ctx, conn, server, dep);
+  const D = dockerBin(server);
+  const c = shq(dep.app_container);
+  const script =
+    `wd=$(${D} inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' ${c}); ` +
+    `cf=$(${D} inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' ${c}); ` +
+    `p=$(${D} inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' ${c}); ` +
+    `[ -n "$wd" ] && [ -n "$p" ] || { echo "not started by Docker Compose" >&2; exit 4; }; ` +
+    `svcs=$(${D} ps -q --filter "label=com.docker.compose.project=$p" | while read -r x; do n=$(${D} inspect -f '{{.Name}}' "$x" | tr -d /); [ "$n" = ${shq(dep.db_container || '-')} ] || ${D} inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$x"; done | sort -u | tr '\\n' ' '); ` +
+    `files=""; for f in $(echo "$cf" | tr ',' ' '); do files="$files -f $f"; done; ` +
+    `cd "$wd" && if ${D} compose version >/dev/null 2>&1; then ${D} compose -p "$p" $files up -d --no-deps $svcs; else docker-compose -p "$p" $files up -d --no-deps $svcs; fi`;
+  await runRemote(ctx, conn, script, { quiet: true, timeout: 600000 });
+  ctx.log(`${dep.server_name}: app containers re-created (Docker Compose passes the database settings as environment variables)`);
+}
+
+/**
+ * Point a server that was added to the project AFTER the database moved (or whose app never really switched)
+ * at the shared database server: firewall → connection test → .env → reload → verify the host the app uses →
+ * health check. Any failure after the .env change puts the old .env files back.
+ */
+export async function joinSharedDb(ctx, projectId, depId) {
+  const project = getProject(projectId);
+  if (!project?.db_server_id) throw new Error('This project has no shared database');
+  const dbs = getDbServer(project.db_server_id);
+  const shared = parseJSON(project.shared_db, null);
+  if (!dbs || !shared?.password) throw new Error('The shared database settings are missing — move the database again');
+  const dep = deploymentsOf(projectId).find((d) => d.id === Number(depId));
+  if (!dep) throw new Error('That server is not part of this project');
+  if (!dep.app_dir) throw new Error(`${dep.server_name}: set its app folder first (the folder with the .env)`);
+  const server = getServer(dep.server_id);
+  const host = shared.host || dbs.bind_ip;
+
+  ctx.step(`Let ${dep.server_name} through the database firewall`);
+  await refreshDbFirewall(ctx, dbs.id, [dep.server_id]);
+
+  const isLive = project.active_deployment_id === dep.id;
+  const dbServer = getServer(dbs.server_id);
+  const conn = await connectTo(ctx, server);
+  const edited = [];
+  let composeEnv = false;
+  let maint = false;
+  let dbConn = null;
+  try {
+    const before = await appDbHost(ctx, conn, server, dep);
+    if (before) ctx.log(`${dep.server_name}: the app uses database host ${before} now`);
+
+    ctx.step(`Test the connection ${dep.server_name} → ${host}:${shared.port || dbs.port}`);
+    const port = Number(shared.port || dbs.port);
+    const t = await runRemote(ctx, conn, `timeout 8 bash -c ${shq(`</dev/tcp/${host}/${port}`)} 2>&1 || timeout 8 nc -z -w 6 ${shq(host)} ${port}`, { quiet: true, okCodes: [0, 1, 2, 124, 127] });
+    if (t.code !== 0) throw new Error(`${dep.server_name} can't reach the database server at ${host}:${port}. Check the database server's cloud/provider firewall too (Switchboard only manages the one on the server itself).`);
+    ctx.log('Connection OK ✓');
+
+    // A standby joins the shared database only when that database really has the live data.
+    const live = isLive ? null : deploymentsOf(projectId).find((d) => d.id === project.active_deployment_id);
+    if (live) {
+      const liveServer = getServer(live.server_id);
+      const lc = await connectTo(ctx, liveServer);
+      try {
+        const lh = await appDbHost(ctx, lc, liveServer, live);
+        if (lh !== null && lh !== host) {
+          throw new Error(`The live server ${live.server_name} still uses its own database (${lh}), not the shared one — so the shared database does not have the live data. Run "Check DB link" on ${live.server_name} first: it copies its data into the shared database and switches it over.`);
+        }
+        if (lh === null) ctx.warn(`Could not read which database ${live.server_name} (live) uses — make sure it is the shared one`);
+      } finally {
+        lc.end();
+      }
+    }
+
+    const env = [`DB_HOST=${host}`, `DB_PORT=${port}`, `DB_DATABASE=${shared.name}`, `DB_USERNAME=${shared.user}`, `DB_PASSWORD=${decrypt(shared.password)}`];
+    if (ENGINES[dbs.engine].type === 'postgres') env.unshift('DB_CONNECTION=pgsql');
+    if (shared.redis && dbs.redis) {
+      env.push(`REDIS_HOST=${host}`, `REDIS_PORT=${dbs.redis_port}`, `REDIS_PASSWORD=${decrypt(dbs.redis_password)}`, 'SESSION_DRIVER=redis', 'CACHE_STORE=redis', 'CACHE_DRIVER=redis');
+    }
+    // Nothing to do only when the app already uses the shared host AND its .env has every setting (same user/password).
+    const cur = await runRemote(ctx, conn, asRoot(server, `cat ${shq(`${dep.app_dir}/.env`)}`), { quiet: true, okCodes: [0, 1] });
+    const lines = new Set((cur.stdout || '').split('\n').map((l) => l.trim()));
+    if (before === host && env.every((l) => lines.has(l))) {
+      ctx.log(`${dep.server_name} already uses the shared database — nothing to change`);
+    } else {
+      if (isLive && before !== host) {
+        // The LIVE server still uses its own database: that one has the real data. Copy it into the shared
+        // database (no writes meanwhile) before pointing the app there — never switch the live site to an old copy.
+        if (before === null) throw new Error(`Can't read which database ${dep.server_name} (live) uses, so it can't be switched safely. Check its DB_HOST by hand.`);
+        requireDb(dep);
+        ctx.step(`Maintenance mode ON at ${dep.server_name} (no new writes while copying)`);
+        maint = await setMaintenance(ctx, conn, project, dep, true);
+        const target = sharedDbDep(project);
+        dbConn = await connectTo(ctx, dbServer);
+        ctx.step(`Back up the shared database on ${dbServer.name} (it gets replaced by the live data)`);
+        try {
+          const oldFile = backupFilePath(project, target, 'before-join');
+          const oldTables = await countTables(dbConn, dbServer, target);
+          const od = await dumpToFile(ctx, dbConn, dbServer, target, oldFile);
+          recordBackup(project, target, 'manual', oldFile, od.size, oldTables, `Shared database before ${dep.server_name}'s live data replaced it`);
+          ctx.log(`Kept as a backup (${oldTables} tables)`);
+        } catch (e) {
+          ctx.warn(`Could not back up the old shared database (${e.message}) — going on, the live data is what counts`);
+        }
+        ctx.step(`Copy the live data: ${dep.server_name} → ${dbServer.name}`);
+        const n0 = await countTables(conn, server, dep);
+        if (n0 === 0) throw new Error(`The database on ${dep.server_name} has 0 tables — refusing to copy an empty database`);
+        const file = backupFilePath(project, dep, 'join');
+        const d = await dumpToFile(ctx, conn, server, dep, file);
+        recordBackup(project, dep, 'manual', file, d.size, n0, `Before moving ${dep.server_name}'s data into the shared database`);
+        await importFromFile(ctx, dbConn, dbServer, target, file);
+        const n1 = await countTables(dbConn, dbServer, target);
+        if (n1 !== n0) throw new Error(`Verification failed: ${dep.server_name} has ${n0} tables, the shared database ${n1}`);
+        ctx.log(`Verified: ${n1} tables ✓ (${dep.server_name}'s own database container is left as it is)`);
+      }
+      if (dep.app_container) {
+        const e = await runRemote(ctx, conn, `${dockerBin(server)} exec ${shq(dep.app_container)} printenv DB_HOST`, { quiet: true, okCodes: [0, 1] });
+        composeEnv = e.code === 0 && !!e.stdout.trim();
+      }
+      for (const f of await envFilesOf(ctx, conn, server, dep)) {
+        ctx.step(`Point ${dep.server_name} at the database server (${f}, old one kept as .env.switchboard-bak)`);
+        await runRemote(ctx, conn, asRoot(server, ENV_EDIT(f)), { stdin: `${env.join('\n')}\n`, quiet: true });
+        edited.push(f);
+      }
+      await reloadApp(ctx, conn, server, dep, composeEnv);
+      const after = await appDbHost(ctx, conn, server, dep);
+      if (after !== null && after !== host) {
+        throw new Error(`${dep.server_name}: after the change the app still uses database host "${after}" — its settings come from somewhere else (check docker-compose.yml "environment:" for DB_HOST)`);
+      }
+      if (after === host) ctx.log(`Verified: the app now uses ${host} ✓`);
+      else ctx.warn(`${dep.server_name}: could not read the app's database host (no Laravel app container?) — check it by hand`);
+    }
+
+    if (maint) {
+      await setMaintenance(ctx, conn, project, dep, false, { signal: null });
+      maint = false;
+    }
+    ctx.step(`Health check ${dep.server_name}`);
+    let r;
+    for (let i = 0; i < 10; i++) {
+      r = await probe(project, getDeployment(dep.id));
+      if (r.ok) break;
+      await sleep(3000);
+    }
+    if (!r.ok) throw new Error(`${dep.server_name} is not healthy with the shared database (${r.error})`);
+    ctx.log(`${dep.server_name}: HTTP ${r.code}`);
+    update('deployments', dep.id, { shared_db_at: now(), data_at: null, data_note: 'Uses the shared database' });
+    ctx.log(`Done. ${dep.server_name} now uses the shared database on ${getServer(dbs.server_id)?.name}. Its own database container is untouched (stop it when you're sure).`);
+  } catch (e) {
+    if (edited.length) {
+      ctx.step('Something failed — putting the old .env files back');
+      try {
+        for (const f of edited) await runRemote(ctx, conn, asRoot(server, ENV_RESTORE(f)), { quiet: true, signal: null });
+        await reloadApp(ctx, conn, server, dep, composeEnv);
+      } catch (e2) {
+        ctx.warn(`${dep.server_name}: could not restore .env (${e2.message}) — copy .env.switchboard-bak back by hand!`);
+      }
+    }
+    throw e;
+  } finally {
+    if (maint) {
+      try {
+        await setMaintenance(ctx, conn, project, dep, false, { signal: null });
+      } catch (e) {
+        ctx.warn(`Could not turn maintenance off at ${dep.server_name}: ${e.message}`);
+      }
+    }
+    conn.end();
+    dbConn?.end();
   }
 }

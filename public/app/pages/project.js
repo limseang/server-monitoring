@@ -231,7 +231,24 @@ export default {
     const dns = computed(() => p.value?.dns_state);
     const dnsRows = computed(() => dns.value?.records || p.value?.dns_records.map((r) => ({ ...r, content: '?' })) || []);
     const ssl = computed(() => p.value?.ssl_state);
-    const dbLabel = (d) => (p.value?.db_server_id ? 'Shared database server' : d.db_type === 'none' ? 'None' : `${d.db_type === 'postgres' ? 'PostgreSQL' : 'MySQL'} · ${d.db_name || '(from env)'} @ ${d.db_container}`);
+    // A server added after the database moved still uses its own container until it joins the shared database.
+    const notJoined = (d) => !!p.value?.db_server_id && d.db_type !== 'none' && !d.shared_db_at;
+    const ownDb = (d) => `${d.db_type === 'postgres' ? 'PostgreSQL' : 'MySQL'} · ${d.db_name || '(from env)'} @ ${d.db_container}`;
+    const dbLabel = (d) => (d.db_type === 'none' ? 'None' : notJoined(d) ? `${ownDb(d)} (own container)` : p.value?.db_server_id ? 'Shared database server' : ownDb(d));
+    async function joinDb(d) {
+      const ok = await confirmBox({
+        title: notJoined(d) ? `Put ${d.server_name} on the shared database?` : `Check ${d.server_name}'s database link?`,
+        message:
+          `Switchboard lets ${d.server_name} through the database server's firewall, tests the connection, then points the app's .env at the shared database (old .env kept as .env.switchboard-bak), restarts the app and checks which database it really uses. Anything failing puts the old .env back.\n\n` +
+          (notJoined(d) ? `Data in ${d.server_name}'s own database container is NOT copied — it simply stops being used (the container is left alone).` : `If it already uses the shared database nothing is changed.`) +
+          (d.is_active
+            ? `\n\n⚠ ${d.server_name} is LIVE. If it still uses its own database, that one has the real data: Switchboard turns on maintenance mode (about a minute per 50 MB), backs up the shared database, copies ${d.server_name}'s data into it, then switches the app over and turns maintenance off.`
+            : `\n\nOnly works once the live server uses the shared database — otherwise it stops and tells you.`),
+        confirmText: notJoined(d) ? 'Join shared database' : 'Check',
+        danger: d.is_active,
+      });
+      if (ok) runJob(http.post(`/projects/${props.id}/db/join`, { deployment: d.id }));
+    }
 
     const openSwitch = (d) => openDialog('switch', { project: p.value, target: d?.id });
     // A live production site on a Staging/Development server, or a staging copy on a Production server.
@@ -350,7 +367,7 @@ export default {
 
     return { envWarn,
       openDialog,
-      store, isPrivateIp, privateOk, p, notFound, tab, backups, jobs, events, busy, active, staleHours, dns, dnsRows, ssl, dbLabel, freshness, fmtDate, bytes, HEALTH,
+      store, isPrivateIp, privateOk, p, notFound, tab, backups, jobs, events, busy, active, staleHours, dns, dnsRows, ssl, dbLabel, notJoined, joinDb, freshness, fmtDate, bytes, HEALTH,
       openTab, load, openSwitch, openSync, addDep, editDep, openCommand, checkNow, refreshDns, fixDns, adopt, toggleMaint, backup, backupLive,
       deploy, deployAll, rollBack, removeDep, copyDep, restore, reprovision, delBackup, keepBackup, kindBadge, kindLabel, sslFor, codeOf, lb, lbCount, LB_BADGE, scaleOut, moveHere, lbMember,
     };
@@ -433,6 +450,7 @@ export default {
           <span class="muted small" v-if="d.health_detail">{{ d.health_detail.code ? 'HTTP ' + d.health_detail.code : '' }}{{ d.health_detail.ms != null ? ' · ' + d.health_detail.ms + ' ms' : '' }} · <ago :at="d.checked_at" /></span>
         </div>
         <div v-if="d.health_detail && !d.health_detail.ok && d.health !== 'maintenance'" class="dep-error"><template v-if="d.server_status === 'up'"><b>The server is online</b> (SSH works), <b>but the website doesn't answer</b> at {{ p.health_scheme }}://{{ d.server_ip }}{{ p.health_port ? ':' + p.health_port : '' }}{{ p.health_path }} — </template>{{ d.health_detail.error }}</div>
+        <div v-if="notJoined(d)" class="dep-warn">⚠ <b>Not on the shared database</b> — this server was added after the database moved, so its app still uses its own database container (old data). Visitors can't be sent here until it joins. <button class="admin-only btn btn-sm mt-8" @click="joinDb(d)">Join shared database</button></div>
         <div v-if="isPrivateIp(d.server_ip) && !lb && !privateOk" class="dep-warn">⚠ <b>Private IP</b> — visitors and Cloudflare can't reach {{ d.server_ip }}, so switching traffic here is blocked. Set the server's public IP (keep this one as "SSH host") and forward ports 80/443 to it.</div>
         <div>
           <uptime-bar :bars="d.bars" />
@@ -454,10 +472,11 @@ export default {
             <button class="admin-only btn btn-sm" @click="moveHere(d)">Move all traffic here</button>
           </template>
           <template v-else>
-            <button v-if="!d.is_active" class="admin-only btn btn-primary btn-sm" @click="openSwitch(d)" :disabled="!p.dns_records.length || (isPrivateIp(d.server_ip) && !privateOk)">Switch traffic here</button>
+            <button v-if="!d.is_active" class="admin-only btn btn-primary btn-sm" @click="openSwitch(d)" :disabled="!p.dns_records.length || (isPrivateIp(d.server_ip) && !privateOk) || notJoined(d)" :title="notJoined(d) ? 'Join the shared database first' : ''">Switch traffic here</button>
             <button v-if="!d.is_active && active && !p.db_server_id" class="admin-only btn btn-sm" @click="openSync(active, d)" :disabled="d.db_type === 'none'">Copy data from live</button>
           </template>
           <button v-if="!p.db_server_id" class="dev-only btn btn-sm" @click="backup(d)" :disabled="d.db_type === 'none'" title="Save a copy of the database now">Backup</button>
+          <button v-if="p.db_server_id && !notJoined(d) && d.db_type !== 'none'" class="admin-only btn btn-sm" @click="joinDb(d)" title="Check that this server's app really uses the shared database (fixes it if not)">Check DB link</button>
           <button class="dev-only btn btn-sm" @click="toggleMaint(d)" title="Show visitors a 'back soon' page while you work">{{ d.maintenance ? 'Maintenance off' : 'Maintenance' }}</button>
           <button class="dev-only btn btn-sm" @click="deploy(d)" :disabled="!p.deploy_script" :title="p.deploy_script ? '' : 'Set a deploy script in Settings'">Deploy</button>
         </div>

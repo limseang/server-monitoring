@@ -9,7 +9,7 @@ import { alert, logEvent } from './events.js';
 import { enqueue, hasActiveJob } from './jobs.js';
 import { connect, exec } from './ssh.js';
 import { probe, certCheck } from './health.js';
-import { deploymentsOf, deploymentsOnServer, getDeployment, getProject, parseJSON, servesProduction, envLabel } from './models.js';
+import { deploymentsOf, deploymentsOnServer, getDeployment, getProject, parseJSON, servesProduction, envLabel, sharedDbProblem } from './models.js';
 import { refreshDnsState, dnsTargetProblem } from './ops/dns.js';
 import { dockerBin } from './ops/remote.js';
 import { isLb, lbRuntime, rotationSig, saveRuntime, CONF_TAG } from './ops/lb.js';
@@ -114,7 +114,7 @@ function evaluateFailover(projectId) {
   // (the switch turns maintenance off and health-checks them before DNS is touched).
   const rank = (d) => (d.health === 'up' ? 0 : 1);
   const candidates = deps
-    .filter((d) => d.id !== active.id && d.server_status !== 'down' && (d.health === 'up' || (d.health === 'maintenance' && d.maintenance)) && !dnsTargetProblem(project, d))
+    .filter((d) => d.id !== active.id && d.server_status !== 'down' && (d.health === 'up' || (d.health === 'maintenance' && d.maintenance)) && !dnsTargetProblem(project, d) && !sharedDbProblem(project, d))
     .sort((a, b) => rank(a) - rank(b) || a.priority - b.priority || a.id - b.id);
   // A production site never fails over to a server marked Staging or Development on its own.
   const prodProject = (project.env || 'production') === 'production';

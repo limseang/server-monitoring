@@ -455,6 +455,15 @@ const MIGRATIONS = [
     PRIMARY KEY (project_id, minute, upstream)
   );
   `,
+  // v24: when this server's app was pointed at the project's shared database server. A server added to the project
+  //      after the move still talks to its own database container — it must not get visitors until it joins.
+  //      Existing rows: servers that were in the project when the database was moved joined then.
+  `
+  ALTER TABLE deployments ADD COLUMN shared_db_at TEXT;
+  UPDATE deployments SET shared_db_at = (SELECT json_extract(p.shared_db, '$.moved_at') FROM projects p WHERE p.id = deployments.project_id)
+    WHERE project_id IN (SELECT id FROM projects WHERE db_server_id IS NOT NULL AND shared_db IS NOT NULL)
+      AND created_at <= (SELECT json_extract(p.shared_db, '$.moved_at') FROM projects p WHERE p.id = deployments.project_id);
+  `,
 ];
 
 const current = db.prepare('PRAGMA user_version').get().user_version;
