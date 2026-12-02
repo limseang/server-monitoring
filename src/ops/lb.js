@@ -11,7 +11,7 @@
  * visitors goes through applyLb(), so both behave the same.
  */
 import { update, now, tx } from '../db.js';
-import { getProject, getServer, getDeployment, deploymentsOf, parseJSON } from '../models.js';
+import { getProject, getServer, getDeployment, deploymentsOf, parseJSON, sharedDbProblem } from '../models.js';
 import { probe, httpCheck } from '../health.js';
 import { sleep } from '../util.js';
 import { connectTo } from './remote.js';
@@ -113,6 +113,8 @@ async function waitDrain(ctx, project) {
 function mustMember(project, id) {
   const d = getDeployment(Number(id));
   if (!d || d.project_id !== project.id) throw new Error('That server is not part of this project');
+  const dbProblem = sharedDbProblem(project, d);
+  if (dbProblem) throw new Error(dbProblem);
   return d;
 }
 

@@ -27,6 +27,7 @@ import {
   deploymentPublic,
   projectPublic,
   parseJSON,
+  sharedDbProblem,
 } from './models.js';
 import * as cf from './cloudflare.js';
 import { connect, exec, withSSH } from './ssh.js';
@@ -1013,6 +1014,14 @@ api.post('/projects/:id/db/move', (req, res) => {
   res.json({ job: lbEnqueue(req, p, 'db-move', `Move database to ${getServer(dbs.server_id)?.name} (${p.name})`, { db_server: dbs.id, maintenance: req.body.maintenance === undefined ? true : bool(req.body.maintenance), redis: req.body.redis === undefined ? true : bool(req.body.redis) }) });
 });
 
+api.post('/projects/:id/db/join', (req, res) => {
+  const p = lbProject(req, { needLb: false });
+  if (!p.db_server_id) throw bad('This project has no shared database');
+  const dep = mustDep(p, req.body.deployment);
+  if (!dep.app_dir) throw bad(`Set the app folder of ${dep.server_name} first`);
+  res.json({ job: lbEnqueue(req, p, 'db-join', `Join shared database: ${dep.server_name} (${p.name})`, { deployment: dep.id }) });
+});
+
 api.post('/projects/:id/backup-shared', (req, res) => {
   const p = mustProject(req.params.id);
   if (!p.db_server_id) throw bad('This project has no shared database');
@@ -1739,6 +1748,8 @@ api.post('/projects/:id/switch', (req, res) => {
     const problem = dnsTargetProblem(p, target);
     if (problem) throw bad(problem);
   }
+  const dbProblem = sharedDbProblem(p, target);
+  if (dbProblem) throw bad(dbProblem);
   if (!parseJSON(p.dns_records, []).length) throw bad('Link the Cloudflare DNS records to this project first (project Settings tab)');
   if (!getSetting('cf_token')) throw bad('Add your Cloudflare API token first (Settings)');
   const job = enqueue({

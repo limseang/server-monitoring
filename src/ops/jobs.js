@@ -3,7 +3,7 @@ import { get, insert, run, tx, update, now } from '../db.js';
 import { bus } from '../bus.js';
 import { alert, logEvent } from '../events.js';
 import { defineJob } from '../jobs.js';
-import { getProject, getServer, getDeployment, deploymentsOf, parseJSON } from '../models.js';
+import { getProject, getServer, getDeployment, deploymentsOf, parseJSON, sharedDbProblem } from '../models.js';
 import { probe } from '../health.js';
 import { fmtBytes, sleep } from '../util.js';
 import { connectTo, runRemote, dockerExec, dockerBin, shellScript, shq, asRoot, GIT_NO_WAIT, GIT_TRUST, gitTrack, gitCheckoutCommit, gitHint } from './remote.js';
@@ -17,7 +17,7 @@ import { hostAppScript } from './hostapps.js';
 import { ownContainerId } from './wipe.js';
 import { checkProjectNow, collectMetrics } from '../monitor.js';
 import { isLb, addMember, drainMember, moveTraffic, whileDrained, enableLb, disableLb, applyLb, saveRuntime } from './lb.js';
-import { setupDbServer, moveDatabase, sharedDbDep, refreshDbFirewall } from './dbserver.js';
+import { setupDbServer, moveDatabase, sharedDbDep, refreshDbFirewall, joinSharedDb } from './dbserver.js';
 import { ensureLocal } from './backupstore.js';
 import { runOsUpgrade } from './osupgrade.js';
 import { closeForSwitch, openForSwitch, dbAccessOn } from './dbaccess.js';
@@ -74,7 +74,7 @@ defineJob('switch', async (ctx, p) => {
   }
   const source = deploymentsOf(project.id).find((d) => d.id === project.active_deployment_id) || null;
   if (source && source.id === target.id) throw new Error(`${target.server_name} is already the active server`);
-  const dnsProblem = dnsTargetProblem(project, target);
+  const dnsProblem = dnsTargetProblem(project, target) || sharedDbProblem(project, target);
   if (dnsProblem) throw new Error(dnsProblem); // before maintenance mode / copying, so nothing changes
   const link = `#/projects/${project.id}`;
   const hasDb = !!source && source.db_type !== 'none';
@@ -618,6 +618,8 @@ lbJob('scale-out', async (ctx, project, p) => {
       health: 'unknown',
       data_at: null,
       data_note: project.db_server_id ? 'Uses the shared database' : `Cloned from ${source.server_name}`,
+      // The clone copied the source's .env, which already points at the shared database.
+      shared_db_at: project.db_server_id && source.shared_db_at && p.clone !== false ? now() : null,
       created_at: now(),
     });
     dep = getDeployment(id);
@@ -668,6 +670,12 @@ defineJob('dbserver-setup', async (ctx, p) => {
 lbJob('db-move', async (ctx, project, p) => {
   await moveDatabase(ctx, project.id, p);
   alert('success', `${project.name}: database moved to the database server — every server now uses the same data`, { projectId: project.id, jobId: ctx.id, user: ctx.user, link: `#/projects/${project.id}` });
+});
+
+lbJob('db-join', async (ctx, project, p) => {
+  await joinSharedDb(ctx, project.id, p.deployment);
+  const dep = getDeployment(Number(p.deployment));
+  alert('success', `${project.name}: ${dep?.server_name} now uses the shared database — switching there keeps the live data`, { projectId: project.id, jobId: ctx.id, user: ctx.user, link: `#/projects/${project.id}` });
 });
 
 /* --------------------------------------------------------------------------- APP OUTSIDE DOCKER */
