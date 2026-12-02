@@ -705,7 +705,15 @@ export async function joinSharedDb(ctx, projectId, depId) {
     const env = [`DB_HOST=${host}`, `DB_PORT=${port}`, `DB_DATABASE=${shared.name}`, `DB_USERNAME=${shared.user}`, `DB_PASSWORD=${decrypt(shared.password)}`];
     if (ENGINES[dbs.engine].type === 'postgres') env.unshift('DB_CONNECTION=pgsql');
     if (shared.redis && dbs.redis) {
-      env.push(`REDIS_HOST=${host}`, `REDIS_PORT=${dbs.redis_port}`, `REDIS_PASSWORD=${decrypt(dbs.redis_password)}`, 'SESSION_DRIVER=redis', 'CACHE_STORE=redis', 'CACHE_DRIVER=redis');
+      // Only move Redis when this server can reach it: an app whose sessions/cache wait on an unreachable Redis
+      // hangs on every request. Otherwise it keeps its own Redis and still uses the shared database.
+      const rp = Number(dbs.redis_port);
+      const rt = await runRemote(ctx, conn, `timeout 8 bash -c ${shq(`</dev/tcp/${host}/${rp}`)} 2>&1 || timeout 8 nc -z -w 6 ${shq(host)} ${rp}`, { quiet: true, okCodes: [0, 1, 2, 124, 127] });
+      if (rt.code === 0) {
+        env.push(`REDIS_HOST=${host}`, `REDIS_PORT=${rp}`, `REDIS_PASSWORD=${decrypt(dbs.redis_password)}`, 'SESSION_DRIVER=redis', 'CACHE_STORE=redis', 'CACHE_DRIVER=redis');
+      } else {
+        ctx.warn(`${dep.server_name} can't reach Redis at ${host}:${rp} — it keeps its own Redis (sessions/cache are not shared). Open port ${rp} for ${server.ip} in the database server's cloud/provider firewall to share it, then run this again.`);
+      }
     }
     // Nothing to do only when the app already uses the shared host AND its .env has every setting (same user/password).
     const cur = await runRemote(ctx, conn, asRoot(server, `cat ${shq(`${dep.app_dir}/.env`)}`), { quiet: true, okCodes: [0, 1] });
