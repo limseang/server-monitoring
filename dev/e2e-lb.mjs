@@ -85,7 +85,7 @@ await step('Reset the VPSs and the dashboard', async () => {
   // A previous (failed) run may have left vps-src's app stopped or its .env changed.
   on('vps-src', 'docker start shop-app-1 >/dev/null; f=/srv/shop/.env; [ -f $f.switchboard-bak ] && cp $f.switchboard-bak $f && rm -f $f.switchboard-bak; true');
   // Undo the Laravel-style second env file of an earlier run.
-  on('vps-src', `cd /srv/shop && rm -f project.env project.env.switchboard-bak .env.switchboard-bak && sed -i -e 's#^    env_file: .*#    env_file: .env#' -e '/^    environment: { DB_HOST: db }$/d' docker-compose.yml && docker compose up -d app >/dev/null 2>&1; true`);
+  on('vps-src', `cd /srv/shop && rm -f project.env project.env.switchboard-bak .env.switchboard-bak && sed -i -e 's#^DB_HOST=.*#DB_HOST=db#' -e '/^REDIS_HOST=/d' .env && sed -i -e 's#^    env_file: .*#    env_file: .env#' -e '/^    environment: { DB_HOST: db }$/d' docker-compose.yml && docker compose up -d app >/dev/null 2>&1; true`);
   for (let i = 0; i < 20 && !onOk('vps-src', 'curl -sf localhost:8080/up'); i++) await sleep(500);
   await fetch(`${CF}/__reset`);
   for (let i = 0; i < 30 && !onOk('vps-lb', 'pgrep sshd'); i++) await sleep(500);
@@ -148,11 +148,12 @@ const appEnv = (k) => on('vps-src', `docker exec shop-app-1 printenv ${k} || tru
 await step('Move is refused (and undone) when docker-compose hard-codes DB_HOST', async () => {
   twoEnvFiles(true);
   check(appEnv('DB_HOST') === 'db', 'app container starts with DB_HOST=db');
+  const envBefore = on('vps-src', 'cat /srv/shop/.env /srv/shop/project.env');
   const dbs = (await api('GET', '/db-servers')).servers[0];
   const { job } = await api('POST', `/projects/${project.id}/db/move`, { db_server: dbs.id });
   const j = await waitJob(job, 'failed');
   check(/still uses the database at "db"/.test(j.error || '') && /environment:/.test(j.error || ''), 'the in-container check notices the app still uses "db" and names environment:');
-  check(/^DB_HOST=db$/m.test(on('vps-src', 'cat /srv/shop/.env')) && /^DB_HOST=db$/m.test(on('vps-src', 'cat /srv/shop/project.env')), '.env and project.env put back');
+  check(on('vps-src', 'cat /srv/shop/.env /srv/shop/project.env') === envBefore, '.env and project.env put back exactly as they were');
   check(appEnv('REDIS_HOST') === 'redis', 'container recreated with the old settings');
   check(!(await proj()).db_server_id, 'project still uses its own database');
   for (let i = 0; i < 20 && !onOk('vps-src', 'curl -sf localhost:8080/up'); i++) await sleep(500);
