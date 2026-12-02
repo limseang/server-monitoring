@@ -41,3 +41,22 @@ test('findContainerScript quotes the program and uses the server docker command'
   assert.match(s, /^sudo docker ps --format/);
   assert.match(s, /sudo docker exec "\$n" sh -c 'command -v php >\/dev\/null 2>&1'/);
 });
+
+test('servicesToRecreate: app services only, never the local database or Redis', async () => {
+  const { servicesToRecreate } = await import('../src/ops/appcontainer.js');
+  const out = [
+    'app laravel-api-app laravel-api-app:latest',
+    'queue laravel-api-queue laravel-api-app:latest',
+    'reverb laravel-api-reverb laravel-api-app:latest',
+    'redis laravel-api-redis redis:7-alpine',
+    'mysql laravel-api-db mysql:8.0',
+    'cache laravel-api-cache bitnami/valkey:8',
+    'nginx laravel-api-nginx nginx:alpine',
+    'db other-db mariadb:11',
+  ].join('\n');
+  assert.deepEqual(servicesToRecreate(out, 'app', 'laravel-api-db'), ['app', 'queue', 'reverb', 'nginx']);
+  // a home-built Redis image is caught by its service name
+  assert.deepEqual(servicesToRecreate('redis x-redis docker-redis\napp x-app x', 'app', null), ['app']);
+  // the app's own service is always kept
+  assert.deepEqual(servicesToRecreate('', 'app', null), ['app']);
+});

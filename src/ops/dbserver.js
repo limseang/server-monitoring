@@ -27,6 +27,7 @@ import { sleep } from '../util.js';
 import { connectTo, runRemote, asRoot, dockerBin, shq } from './remote.js';
 import { ensureDocker } from './clone.js';
 import { setMaintenance } from './app.js';
+import { servicesToRecreate } from './appcontainer.js';
 import { dumpToFile, importFromFile, countTables, backupFilePath, recordBackup, requireDb } from './database.js';
 
 const DIR = '/opt/switchboard-db';
@@ -383,19 +384,7 @@ async function recreateApp(ctx, conn, server, dep, info) {
   }
   const c = info.compose;
   if (c) {
-    const ps = await runRemote(ctx, conn, `${D} ps --filter ${shq(`label=com.docker.compose.project=${c.project}`)} --format '{{.Label "com.docker.compose.service"}} {{.Names}}'`, { quiet: true });
-    const services = new Set([c.service]);
-    for (const line of ps.stdout.split('\n')) {
-      const [svc, name] = line.trim().split(/\s+/);
-      if (svc && name && name !== dep.db_container) services.add(svc);
-    }
-    await runRemote(
-      ctx,
-      conn,
-      `${D} compose -p ${shq(c.project)} --project-directory ${shq(c.wd)} ${c.files.map((f) => `-f ${shq(f)}`).join(' ')} up -d --force-recreate --no-deps ${[...services].map(shq).join(' ')}`,
-      { quiet: true, timeout: 600000 },
-    );
-    ctx?.log(`${dep.server_name}: recreated ${[...services].join(', ')} (so they read the new settings)`);
+    await composeUp(ctx, conn, server, dep, c, true);
   } else {
     ctx?.warn(`${dep.server_name}: ${dep.app_container} was not started by Docker Compose — restarting it. If it gets its settings from "docker run --env-file", recreate it yourself.`);
     await runRemote(ctx, conn, `${D} restart ${shq(dep.app_container)} >/dev/null`, { quiet: true, timeout: 300000 });
@@ -647,18 +636,26 @@ async function envFilesOf(ctx, conn, server, dep) {
  */
 async function reloadApp(ctx, conn, server, dep, composeEnv) {
   if (!composeEnv) return restartApp(ctx, conn, server, dep);
+  const r = await runRemote(ctx, conn, `${dockerBin(server)} inspect -f '{{json .Config.Labels}}' ${shq(dep.app_container)}`, { quiet: true });
+  const l = parseJSON(r.stdout.trim(), {}) || {};
+  const files = String(l['com.docker.compose.project.config_files'] || '').split(',').filter(Boolean);
+  const project = l['com.docker.compose.project'];
+  const wd = l['com.docker.compose.project.working_dir'];
+  if (!project || !wd) throw new Error(`${dep.server_name}: ${dep.app_container} was not started by Docker Compose`);
+  await composeUp(ctx, conn, server, dep, { project, wd, files, service: l['com.docker.compose.service'] }, false);
+}
+
+/**
+ * `docker compose up -d --no-deps` for the app services that run now — never the project's own database or
+ * Redis (see servicesToRecreate): they keep running untouched, so the app's depends_on conditions still hold.
+ */
+async function composeUp(ctx, conn, server, dep, c, force) {
   const D = dockerBin(server);
-  const c = shq(dep.app_container);
-  const script =
-    `wd=$(${D} inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' ${c}); ` +
-    `cf=$(${D} inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' ${c}); ` +
-    `p=$(${D} inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' ${c}); ` +
-    `[ -n "$wd" ] && [ -n "$p" ] || { echo "not started by Docker Compose" >&2; exit 4; }; ` +
-    `svcs=$(${D} ps -q --filter "label=com.docker.compose.project=$p" | while read -r x; do n=$(${D} inspect -f '{{.Name}}' "$x" | tr -d /); [ "$n" = ${shq(dep.db_container || '-')} ] || ${D} inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$x"; done | sort -u | tr '\\n' ' '); ` +
-    `files=""; for f in $(echo "$cf" | tr ',' ' '); do files="$files -f $f"; done; ` +
-    `cd "$wd" && if ${D} compose version >/dev/null 2>&1; then ${D} compose -p "$p" $files up -d --no-deps $svcs; else docker-compose -p "$p" $files up -d --no-deps $svcs; fi`;
-  await runRemote(ctx, conn, script, { quiet: true, timeout: 600000 });
-  ctx.log(`${dep.server_name}: app containers re-created (Docker Compose passes the database settings as environment variables)`);
+  const ps = await runRemote(ctx, conn, `${D} ps --filter ${shq(`label=com.docker.compose.project=${c.project}`)} --format '{{.Label "com.docker.compose.service"}} {{.Names}} {{.Image}}'`, { quiet: true });
+  const services = servicesToRecreate(ps.stdout, c.service, dep.db_container);
+  const args = `-p ${shq(c.project)} --project-directory ${shq(c.wd)} ${c.files.map((f) => `-f ${shq(f)}`).join(' ')} up -d ${force ? '--force-recreate ' : ''}--no-deps ${services.map(shq).join(' ')}`;
+  await runRemote(ctx, conn, `cd ${shq(c.wd)} && if ${D} compose version >/dev/null 2>&1; then ${D} compose ${args}; else docker-compose ${args}; fi`, { quiet: true, timeout: 600000 });
+  ctx?.log(`${dep.server_name}: re-created ${services.join(', ')} so they read the new settings (database/Redis containers left running)`);
 }
 
 /**

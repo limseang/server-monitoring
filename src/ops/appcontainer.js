@@ -47,3 +47,23 @@ export function pickAppContainer(out, appDir) {
   const sorted = [...able].sort((a, b) => score(a) - score(b) || a.name.localeCompare(b.name));
   return { name: sorted[0]?.name || null, all: sorted.map((r) => r.name) };
 }
+
+/** A service/image that holds data (database, Redis, …) — never the app itself. */
+const DATASTORE = /(^|[-_/])(redis|valkey|keydb|dragonfly|mysql|mariadb|percona|postgres(ql)?|pgsql|postgis|timescaledb|mongo(db)?|memcached?)([-_:@.]|$)/i;
+
+/**
+ * Which Compose services to re-create so the app reads new .env settings. `out` is lines of
+ * "service name image" (docker ps). Leaves out the project's own database and datastores like Redis:
+ * re-creating those gains nothing and can break the whole stack — e.g. a Redis whose healthcheck reads
+ * REDIS_* from the edited .env turns unhealthy and every app service that depends on it refuses to start.
+ */
+export function servicesToRecreate(out, appService, dbContainer) {
+  const keep = new Set(appService ? [appService] : []);
+  for (const line of String(out || '').split('\n')) {
+    const [svc, name, image = ''] = line.trim().split(/\s+/);
+    if (!svc || !name || name === dbContainer) continue;
+    if (svc !== appService && (DATASTORE.test(svc) || DATASTORE.test(image) || /^(db|database)$/i.test(svc))) continue;
+    keep.add(svc);
+  }
+  return [...keep];
+}
