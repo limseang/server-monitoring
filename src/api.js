@@ -37,7 +37,7 @@ import { sslStatus, sslProblems, applySsl, SSL_MODES } from './ops/cfssl.js';
 import { certHostnames } from './ops/origincert.js';
 import { scanProject, setupOptions, sslHosts, ACME_CAS } from './ops/serverssl.js';
 import { checkOwnCert } from './ops/sslconf.js';
-import { countTables, backupAbsPath } from './ops/database.js';
+import { countTables, backupAbsPath, tableStats, compareStats, ownDbInUse } from './ops/database.js';
 import { ensureLocal, backupAvailable, removeBackupFiles } from './ops/backupstore.js';
 import { s3Config, testS3 } from './s3.js';
 import { dockerBin, shq, asRoot } from './ops/remote.js';
@@ -1028,6 +1028,26 @@ api.post('/projects/:id/db/check', async (req, res) => {
   const p = mustProject(req.params.id);
   if (!p.db_server_id) throw bad('This project has no shared database');
   res.json({ servers: await checkSharedDb(p.id) });
+});
+
+// Read-only: table-by-table row counts / newest change on the live and a standby database.
+api.get('/projects/:id/db/compare', async (req, res) => {
+  const p = mustProject(req.params.id);
+  const live = req.query.source ? mustDep(p, req.query.source) : getDeployment(p.active_deployment_id);
+  if (!live) throw bad('This project has no live server');
+  const other = mustDep(p, req.query.target);
+  if (other.id === live.id) throw bad('Pick a server other than the live one');
+  for (const d of [live, other]) {
+    if (!d.db_type || d.db_type === 'none') throw bad(`${d.server_name} has no database set in this project`);
+    if (!ownDbInUse(p, d)) throw bad(`${d.server_name} uses the shared database server — every server reads the same data there, so there is nothing to compare`);
+  }
+  const stats = (d) => withSSH(getServer(d.server_id), (conn) => tableStats(conn, getServer(d.server_id), d), { timeout: 20000 });
+  try {
+    const [a, b] = await Promise.all([stats(live), stats(other)]);
+    res.json({ ok: true, at: new Date().toISOString(), live: { id: live.id, server_name: live.server_name }, standby: { id: other.id, server_name: other.server_name, data_at: other.data_at, data_note: other.data_note }, ...compareStats(a, b) });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
 });
 
 api.post('/projects/:id/db/join', (req, res) => {

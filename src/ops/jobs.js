@@ -8,7 +8,7 @@ import { probe } from '../health.js';
 import { fmtBytes, sleep } from '../util.js';
 import { connectTo, runRemote, dockerExec, dockerBin, shellScript, shq, asRoot, GIT_NO_WAIT, GIT_TRUST, gitTrack, gitCheckoutCommit, gitHint } from './remote.js';
 import { noteGitCommit } from './ci.js';
-import { syncDatabase, backupDeployment, importFromFile, countTables, backupAbsPath, pruneBackups, requireDb } from './database.js';
+import { syncDatabase, backupDeployment, importFromFile, countTables, backupAbsPath, pruneBackups, requireDb, ownDbInUse } from './database.js';
 import { syncFiles, parseSyncPaths } from './files.js';
 import { setMaintenance } from './app.js';
 import { pointDnsTo, purgeProjectCache, refreshDnsState, dnsTargetProblem } from './dns.js';
@@ -17,7 +17,7 @@ import { hostAppScript } from './hostapps.js';
 import { ownContainerId } from './wipe.js';
 import { checkProjectNow, collectMetrics } from '../monitor.js';
 import { isLb, addMember, drainMember, moveTraffic, whileDrained, enableLb, disableLb, applyLb, saveRuntime } from './lb.js';
-import { setupDbServer, moveDatabase, sharedDbDep, refreshDbFirewall, joinSharedDb } from './dbserver.js';
+import { setupDbServer, moveDatabase, sharedDbDep, refreshDbFirewall, joinSharedDb, checkSharedDb } from './dbserver.js';
 import { ensureLocal } from './backupstore.js';
 import { runOsUpgrade } from './osupgrade.js';
 import { closeForSwitch, openForSwitch, dbAccessOn } from './dbaccess.js';
@@ -199,8 +199,17 @@ defineJob('sync', async (ctx, p) => {
   const source = mustDep(project, p.source);
   const target = mustDep(project, p.target);
   if (source.id === target.id) throw new Error('Source and target are the same server');
-  if (project.db_server_id && p.db !== false && !p.files) throw new Error('All servers of this project share one database — there is nothing to copy');
-  if (project.db_server_id) p.db = false;
+  // A shared database means one copy of the data — unless both apps still use their own DB container
+  // (not joined yet, or the link check found them pointing at the local one). Then copy those.
+  let ownDbs = !project.db_server_id;
+  if (project.db_server_id && p.db !== false) {
+    await checkSharedDb(project.id).catch((e) => ctx.warn(`Could not check which database the apps use: ${e.message}`));
+    const fresh = mustProject(project.id);
+    ownDbs = ownDbInUse(fresh, source) && ownDbInUse(fresh, target);
+    if (ownDbs) ctx.log(`${source.server_name} and ${target.server_name} both use their own database container (not the shared database server) — copying that.`);
+  }
+  if (!ownDbs && p.db !== false && !p.files) throw new Error('All servers of this project share one database — there is nothing to copy');
+  if (!ownDbs) p.db = false;
   const link = `#/projects/${project.id}`;
   const sourceLive = project.active_deployment_id === source.id;
   const targetActive = project.active_deployment_id === target.id;

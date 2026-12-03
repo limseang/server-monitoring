@@ -234,7 +234,13 @@ export default {
     // A server added after the database moved still uses its own container until it joins the shared database.
     const notJoined = (d) => !!p.value?.db_server_id && d.db_type !== 'none' && !d.shared_db_at;
     const ownDb = (d) => `${d.db_type === 'postgres' ? 'PostgreSQL' : 'MySQL'} · ${d.db_name || '(from env)'} @ ${d.db_container}`;
-    const dbLabel = (d) => (d.db_type === 'none' ? 'None' : notJoined(d) ? `${ownDb(d)} (own container)` : p.value?.db_server_id ? 'Shared database server' : ownDb(d));
+    // Joined the shared database on paper, but the last link check found the app still using its own container.
+    const linkWrong = (d) => !!p.value?.db_server_id && !!d.shared_db_at && (p.value.shared_db?.check?.servers || []).some((s) => s.deployment_id === d.id && s.state === 'wrong');
+    // The app reads/writes its own DB container → copying / comparing between servers makes sense.
+    const ownDbUsed = (d) => d.db_type !== 'none' && (!p.value?.db_server_id || notJoined(d) || linkWrong(d));
+    const canCopyFromLive = (d) => !d.is_active && !!active.value && ownDbUsed(d) && ownDbUsed(active.value);
+    const dbLabel = (d) =>
+      d.db_type === 'none' ? 'None' : notJoined(d) ? `${ownDb(d)} (own container)` : linkWrong(d) ? `${ownDb(d)} (own container — NOT the shared database)` : p.value?.db_server_id ? 'Shared database server' : ownDb(d);
     async function joinDb(d) {
       const ok = await confirmBox({
         title: notJoined(d) ? `Put ${d.server_name} on the shared database?` : `Check ${d.server_name}'s database link?`,
@@ -259,6 +265,7 @@ export default {
       return '';
     };
     const openSync = (source, target) => openDialog('sync', { project: p.value, source: source?.id, target: target?.id });
+    const openCompare = (d) => openDialog('db-compare', { project: p.value, target: d.id });
     const addDep = () => (p.value.available_servers.length ? openDialog('deployment', { project: p.value }) : (toast('All servers are already in this project — add a new server first', 'warn'), openDialog('server')));
     const editDep = (d) => openDialog('deployment', { project: p.value, dep: d });
     const openCommand = (d) => openDialog('command', { dep: d });
@@ -368,7 +375,7 @@ export default {
     return { envWarn,
       openDialog,
       store, isPrivateIp, privateOk, p, notFound, tab, backups, jobs, events, busy, active, staleHours, dns, dnsRows, ssl, dbLabel, notJoined, joinDb, freshness, fmtDate, bytes, HEALTH,
-      openTab, load, openSwitch, openSync, addDep, editDep, openCommand, checkNow, refreshDns, fixDns, adopt, toggleMaint, backup, backupLive,
+      openTab, load, openSwitch, openSync, openCompare, canCopyFromLive, linkWrong, addDep, editDep, openCommand, checkNow, refreshDns, fixDns, adopt, toggleMaint, backup, backupLive,
       deploy, deployAll, rollBack, removeDep, copyDep, restore, reprovision, delBackup, keepBackup, kindBadge, kindLabel, sslFor, codeOf, lb, lbCount, LB_BADGE, scaleOut, moveHere, lbMember,
     };
   },
@@ -397,7 +404,7 @@ export default {
       <div class="actions">
         <button v-if="lb" class="admin-only btn btn-primary" @click="scaleOut">+ Add server</button>
         <button v-else class="admin-only btn btn-primary" :disabled="p.deployments.length < 2" @click="openSwitch()">⇄ Switch server</button>
-        <button v-if="!p.db_server_id" class="admin-only btn" :disabled="p.deployments.length < 2" @click="openSync(active)">Copy data</button>
+        <button v-if="!p.db_server_id || p.deployments.some(canCopyFromLive)" class="admin-only btn" :disabled="p.deployments.length < 2" @click="openSync(active)">Copy data</button>
         <button v-if="p.template || p.git_repo" class="btn" @click="openDialog('project-guide', { project: p })" title="How to use it on the server and on your computer, and how to deploy every push">📘 How to use</button>
         <menu-btn label="More ▾">
           <button class="menu-item" @click="checkNow" :disabled="busy.check">Run health check now</button>
@@ -473,7 +480,8 @@ export default {
           </template>
           <template v-else>
             <button v-if="!d.is_active" class="admin-only btn btn-primary btn-sm" @click="openSwitch(d)" :disabled="!p.dns_records.length || (isPrivateIp(d.server_ip) && !privateOk) || notJoined(d)" :title="notJoined(d) ? 'Join the shared database first' : ''">Switch traffic here</button>
-            <button v-if="!d.is_active && active && !p.db_server_id" class="admin-only btn btn-sm" @click="openSync(active, d)" :disabled="d.db_type === 'none'">Copy data from live</button>
+            <button v-if="canCopyFromLive(d)" class="admin-only btn btn-sm" @click="openSync(active, d)">Copy data from live</button>
+            <button v-if="canCopyFromLive(d)" class="dev-only btn btn-sm" @click="openCompare(d)" title="Count rows in every table here and on live, and show what differs (read-only)">Compare DB with live</button>
           </template>
           <button v-if="!p.db_server_id" class="dev-only btn btn-sm" @click="backup(d)" :disabled="d.db_type === 'none'" title="Save a copy of the database now">Backup</button>
           <button v-if="p.db_server_id && !notJoined(d) && d.db_type !== 'none'" class="admin-only btn btn-sm" @click="joinDb(d)" title="Check that this server's app really uses the shared database (fixes it if not)">Check DB link</button>

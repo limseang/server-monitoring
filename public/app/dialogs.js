@@ -13,6 +13,7 @@ import { RemoveDeploymentDialog, DeleteProjectDialog, ResetServerDialog, Reinsta
 import { CleanupDialog } from './cleanupdialog.js';
 import { SshGuardDialog } from './sshguard.js';
 import { CopyProjectDialog } from './copydialog.js';
+import { DbCompareDialog } from './dbcompare.js';
 import { LinkGithubDialog, CloneGuideDialog, ProjectGuideDialog } from './gitlink.js';
 import { ServerToolsNeeded } from './servertools.js';
 import { SwapEnvDialog, EnvBadge, ENVS, ENV_ORDER, envOf, servesProduction } from './serverenv.js';
@@ -950,6 +951,7 @@ export const DIALOGS = {
   switch: SwitchDialog,
   'server-env-swap': SwapEnvDialog,
   sync: SyncDialog,
+  'db-compare': DbCompareDialog,
   clone: CloneDialog,
   'project-copy': CopyProjectDialog,
   'server-reset': ResetServerDialog,

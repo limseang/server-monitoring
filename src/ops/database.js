@@ -314,3 +314,112 @@ export async function syncDatabase(ctx, { project, source, target, srcConn, dstC
   pruneBackups(project);
   return { tables: srcTables, size: dump.size };
 }
+
+/* ------------------------------------------------------------------ compare two databases */
+
+// Builds one "SELECT name, COUNT(*), newest, max id FROM t UNION ALL …" query over every table,
+// so each side needs two round trips at most. Read-only: plain SELECTs, no locks.
+const MYSQL_STATS_SQL = `SET SESSION group_concat_max_len = 16777216;
+SELECT GROUP_CONCAT(CONCAT('SELECT ', QUOTE(t.TABLE_NAME), ', COUNT(*), ',
+  IF(u.COLUMN_NAME IS NOT NULL, 'MAX(\`updated_at\`)', IF(c.COLUMN_NAME IS NOT NULL, 'MAX(\`created_at\`)', 'NULL')), ', ',
+  IF(i.COLUMN_NAME IS NOT NULL, 'MAX(\`id\`)', 'NULL'),
+  ' FROM \`', REPLACE(t.TABLE_NAME, '\`', '\`\`'), '\`') ORDER BY t.TABLE_NAME SEPARATOR ' UNION ALL ')
+FROM information_schema.TABLES t
+LEFT JOIN information_schema.COLUMNS u ON u.TABLE_SCHEMA = t.TABLE_SCHEMA AND u.TABLE_NAME = t.TABLE_NAME AND u.COLUMN_NAME = 'updated_at'
+LEFT JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME AND c.COLUMN_NAME = 'created_at'
+LEFT JOIN information_schema.COLUMNS i ON i.TABLE_SCHEMA = t.TABLE_SCHEMA AND i.TABLE_NAME = t.TABLE_NAME AND i.COLUMN_NAME = 'id'
+WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'`;
+
+const pgHas = (col) => `EXISTS (SELECT 1 FROM information_schema.columns k WHERE k.table_schema = t.table_schema AND k.table_name = t.table_name AND k.column_name = '${col}')`;
+const PG_STATS_SQL = `SELECT string_agg(format('SELECT %L, count(*), %s, %s FROM %I.%I',
+  CASE WHEN t.table_schema = 'public' THEN t.table_name ELSE t.table_schema || '.' || t.table_name END,
+  CASE WHEN ${pgHas('updated_at')} THEN 'max(updated_at)::text' WHEN ${pgHas('created_at')} THEN 'max(created_at)::text' ELSE 'NULL::text' END,
+  CASE WHEN ${pgHas('id')} THEN 'max(id::text)' ELSE 'NULL::text' END,
+  t.table_schema, t.table_name), ' UNION ALL ' ORDER BY t.table_schema, t.table_name)
+FROM information_schema.tables t
+WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema') AND t.table_type = 'BASE TABLE'`;
+
+function statsCommand(server, dep) {
+  const script = isPg(dep)
+    ? [
+        PG_AUTH,
+        'Q="$(psql -U "$U" -d "$D" -X -A -t -c "$SB_SQL")" || exit $?',
+        '[ -n "$Q" ] || exit 0',
+        `exec psql -U "$U" -d "$D" -X -A -t -F "$(printf '\\t')" -P null=NULL -c "$Q"`,
+      ].join('\n')
+    : [
+        MYSQL_AUTH,
+        MYSQL_CLI,
+        'Q="$("$CLI" -u"$U" "$@" -N -B -e "$SB_SQL" "$D")" || exit $?',
+        '[ -n "$Q" ] && [ "$Q" != NULL ] || exit 0',
+        'exec "$CLI" -u"$U" "$@" -N -B -e "$Q" "$D"',
+      ].join('\n');
+  return dockerExec(server, dep.db_container, script, { env: { ...dbEnv(dep), SB_SQL: isPg(dep) ? PG_STATS_SQL : MYSQL_STATS_SQL } });
+}
+
+/** Per table: exact row count, newest updated_at/created_at, highest id. { name: { rows, newest, maxId } } */
+export async function tableStats(conn, server, dep, { signal } = {}) {
+  requireDb(dep);
+  const r = await exec(conn, statsCommand(server, dep), { timeout: 300000, signal });
+  if (r.code !== 0) throw new Error(`${dep.server_name}: cannot read the database — ${lastLines(r.stderr || r.stdout) || `exit ${r.code}`}`);
+  const out = {};
+  for (const line of r.stdout.split('\n')) {
+    const [name, rows, newest, maxId] = line.split('\t');
+    if (!name || rows === undefined || !/^\d+$/.test(rows)) continue;
+    const v = (x) => (x === undefined || x === 'NULL' || x === '' ? null : x);
+    out[name] = { rows: Number(rows), newest: v(newest), maxId: v(maxId) };
+  }
+  return out;
+}
+
+/** Table-by-table difference between the live (a) and the standby (b) database. */
+export function compareStats(a, b) {
+  const names = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+  const tables = names.map((name) => {
+    const x = a[name];
+    const y = b[name];
+    let state = 'same';
+    if (!y) state = 'only_live';
+    else if (!x) state = 'only_standby';
+    else if (x.rows !== y.rows || x.newest !== y.newest || x.maxId !== y.maxId) state = 'differs';
+    return { name, state, live: x || null, standby: y || null, diff: (x?.rows || 0) - (y?.rows || 0) };
+  });
+  const sum = (o) => Object.values(o).reduce((n, t) => n + t.rows, 0);
+  const newest = (o) => Object.values(o).reduce((m, t) => (t.newest && t.newest > m ? t.newest : m), '') || null;
+  const count = (s) => tables.filter((t) => t.state === s).length;
+  return {
+    tables,
+    summary: {
+      tables: names.length,
+      same: count('same'),
+      differs: count('differs'),
+      only_live: count('only_live'),
+      only_standby: count('only_standby'),
+      rows_live: sum(a),
+      rows_standby: sum(b),
+      newest_live: newest(a),
+      newest_standby: newest(b),
+      identical: tables.every((t) => t.state === 'same'),
+    },
+  };
+}
+
+/**
+ * Does this server's app really use its own database container? Always true without a shared
+ * database; with one, true while the server hasn't joined it or the last link check found the app
+ * still pointing at its own database ("wrong").
+ */
+export function ownDbInUse(project, dep) {
+  if (!project.db_server_id) return true;
+  if (!dep.shared_db_at) return true;
+  const shared = typeof project.shared_db === 'string' ? safeJson(project.shared_db) : project.shared_db;
+  return (shared?.check?.servers || []).some((s) => s.deployment_id === dep.id && s.state === 'wrong');
+}
+
+function safeJson(s) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
