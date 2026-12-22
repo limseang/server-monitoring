@@ -422,7 +422,12 @@ export const SwitchDialog = {
     const target = computed(() => p.deployments.find((d) => d.id === f.target));
     // Live sites belong on Production or Flexible servers — a Staging/Development target needs a tick.
     const envBlocked = computed(() => (p.env || 'production') === 'production' && !!target.value && !servesProduction(target.value.server_env));
-    watch(() => f.target, () => { f.backupTarget = !target.value?.skip_backup; }, { immediate: true });
+    // The live app uses its own database, not the shared one: switching without a copy would show old data.
+    const mustCopy = computed(() => !!target.value?.switch_needs_copy);
+    watch(() => f.target, () => {
+      f.backupTarget = !target.value?.skip_backup;
+      if (mustCopy.value) f.syncDb = hasDb && sourceOk;
+    }, { immediate: true });
     const busy = ref(false);
     const steps = computed(() => {
       const t = target.value?.server_name || 'target';
@@ -456,7 +461,7 @@ export const SwitchDialog = {
         busy.value = false;
       }
     }
-    return { p, f, active, others, target, envBlocked, sourceOk, hasDb, hasFiles, steps, busy, submit, freshness, closeDialog, HEALTH, envOf };
+    return { p, f, active, others, target, mustCopy, envBlocked, sourceOk, hasDb, hasFiles, steps, busy, submit, freshness, closeDialog, HEALTH, envOf };
   },
   template: `
   <modal :title="'Switch traffic — ' + p.name" size="lg" @close="closeDialog">
@@ -483,11 +488,12 @@ export const SwitchDialog = {
       <div v-if="!p.dns_records.length" class="alert alert-error"><span class="alert-icon">✖</span><span>No Cloudflare DNS records linked to this project yet — set them in the project's Settings tab first.</span></div>
 
       <div class="fieldset">
-        <label class="check" :class="{ disabled: !hasDb || !sourceOk }">
-          <input type="checkbox" v-model="f.syncDb" :disabled="!hasDb || !sourceOk">
+        <label class="check" :class="{ disabled: !hasDb || !sourceOk || mustCopy }">
+          <input type="checkbox" v-model="f.syncDb" :disabled="!hasDb || !sourceOk || mustCopy">
           <span class="check-text"><b>Copy the database from {{ active ? active.server_name : 'the live server' }} first</b>
             <span class="hint" v-if="!hasDb">This project has no database configured.</span>
             <span class="hint" v-else-if="!sourceOk">{{ active ? active.server_name + ' is down, so its data cannot be copied now.' : '' }}</span>
+            <span class="hint" v-else-if="mustCopy">Required: both servers use their own database container, so {{ target.server_name }} needs the latest data.</span>
             <span class="hint" v-else>Recommended. {{ target ? target.server_name : 'The target' }} gets the latest data, so nothing is lost.</span></span>
         </label>
         <label v-if="f.syncDb" class="check" style="margin-left:26px"><input type="checkbox" v-model="f.backupTarget"><span class="check-text"><b>Back up {{ target ? target.server_name : 'target' }}'s current database first</b><span class="hint">If the copy fails, it is restored automatically.</span></span></label>
@@ -508,7 +514,7 @@ export const SwitchDialog = {
     </div>
     <template #footer>
       <button class="btn btn-ghost" @click="closeDialog">Cancel</button>
-      <button class="btn btn-primary" @click="submit" :disabled="busy || !target || !p.dns_records.length || (envBlocked && !f.allowEnv)">Switch to {{ target ? target.server_name : '…' }}</button>
+      <button class="btn btn-primary" @click="submit" :disabled="busy || !target || !p.dns_records.length || (envBlocked && !f.allowEnv) || (mustCopy && !f.syncDb)">Switch to {{ target ? target.server_name : '…' }}</button>
     </template>
   </modal>`,
 };

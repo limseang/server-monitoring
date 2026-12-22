@@ -457,7 +457,8 @@ export default {
           <span class="muted small" v-if="d.health_detail">{{ d.health_detail.code ? 'HTTP ' + d.health_detail.code : '' }}{{ d.health_detail.ms != null ? ' · ' + d.health_detail.ms + ' ms' : '' }} · <ago :at="d.checked_at" /></span>
         </div>
         <div v-if="d.health_detail && !d.health_detail.ok && d.health !== 'maintenance'" class="dep-error"><template v-if="d.server_status === 'up'"><b>The server is online</b> (SSH works), <b>but the website doesn't answer</b> at {{ p.health_scheme }}://{{ d.server_ip }}{{ p.health_port ? ':' + p.health_port : '' }}{{ p.health_path }} — </template>{{ d.health_detail.error }}</div>
-        <div v-if="notJoined(d)" class="dep-warn">⚠ <b>Not on the shared database</b> — this server was added after the database moved, so its app still uses its own database container (old data). Visitors can't be sent here until it joins. <button class="admin-only btn btn-sm mt-8" @click="joinDb(d)">Join shared database</button></div>
+        <div v-if="d.switch_needs_copy" class="dep-warn">⚠ <b>Not on the shared database</b> — but the live server isn't either: both apps use their own database container. You can switch here; the live database is copied first.</div>
+        <div v-else-if="notJoined(d)" class="dep-warn">⚠ <b>Not on the shared database</b> — this server was added after the database moved, so its app still uses its own database container (old data). Visitors can't be sent here until it joins. <button class="admin-only btn btn-sm mt-8" @click="joinDb(d)">Join shared database</button></div>
         <div v-if="isPrivateIp(d.server_ip) && !lb && !privateOk" class="dep-warn">⚠ <b>Private IP</b> — visitors and Cloudflare can't reach {{ d.server_ip }}, so switching traffic here is blocked. Set the server's public IP (keep this one as "SSH host") and forward ports 80/443 to it.</div>
         <div>
           <uptime-bar :bars="d.bars" />
@@ -479,7 +480,7 @@ export default {
             <button class="admin-only btn btn-sm" @click="moveHere(d)">Move all traffic here</button>
           </template>
           <template v-else>
-            <button v-if="!d.is_active" class="admin-only btn btn-primary btn-sm" @click="openSwitch(d)" :disabled="!p.dns_records.length || (isPrivateIp(d.server_ip) && !privateOk) || notJoined(d)" :title="notJoined(d) ? 'Join the shared database first' : ''">Switch traffic here</button>
+            <button v-if="!d.is_active" class="admin-only btn btn-primary btn-sm" @click="openSwitch(d)" :disabled="!p.dns_records.length || (isPrivateIp(d.server_ip) && !privateOk) || (notJoined(d) && !d.switch_needs_copy)" :title="notJoined(d) && !d.switch_needs_copy ? 'Join the shared database first' : ''">Switch traffic here</button>
             <button v-if="canCopyFromLive(d)" class="admin-only btn btn-sm" @click="openSync(active, d)">Copy data from live</button>
             <button v-if="canCopyFromLive(d)" class="dev-only btn btn-sm" @click="openCompare(d)" title="Count rows in every table here and on live, and show what differs (read-only)">Compare DB with live</button>
           </template>
