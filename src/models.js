@@ -23,9 +23,28 @@ export const getDeployment = (id) => get(`${DEP_SQL} WHERE d.id = ?`, id);
  * Why this server must not get visitors, or null: the project uses a shared database server but this
  * server's app was never pointed at it, so it still reads and writes its own (old) database container.
  */
-export function sharedDbProblem(project, dep) {
+export function sharedDbProblem(project, dep, { copyDb = false } = {}) {
   if (!project?.db_server_id || !dep || dep.db_type === 'none' || dep.shared_db_at) return null;
+  if (switchNeedsCopy(project, dep)) {
+    if (copyDb) return null;
+    return `${dep.server_name} and the live server both use their own database container, so the live data must be copied during the switch. Tick "Copy the database first".`;
+  }
   return `${dep.server_name} is not on the shared database yet — its app still uses its own database container, so visitors would see old data. Use "Join shared database" on its card first.`;
+}
+
+/**
+ * The project has a shared database server, but the last link check found the LIVE app still using its
+ * own database container, like this standby. Joining the shared database would then show old data:
+ * visitors can be sent here, but only with a copy of the live server's own database.
+ */
+export function switchNeedsCopy(project, dep) {
+  if (!project?.db_server_id || !dep || dep.db_type === 'none' || dep.shared_db_at || dep.id === project.active_deployment_id) return false;
+  const live = getDeployment(project.active_deployment_id);
+  if (!live || live.db_type === 'none') return false;
+  const shared = typeof project.shared_db === 'string' ? parseJSON(project.shared_db) : project.shared_db;
+  // "wrong" can also mean that only Redis is elsewhere, so compare the database host itself.
+  const ownDb = (d) => (shared?.check?.servers || []).some((s) => s.deployment_id === d.id && s.state === 'wrong' && s.db && s.db !== shared.host);
+  return ownDb(live) && ownDb(dep);
 }
 
 /** Strip secrets before sending to the browser. */
@@ -51,6 +70,7 @@ export function deploymentPublic(d, project) {
     health_detail: parseJSON(health_detail),
     proxy_state: parseJSON(rest.proxy_state),
     is_active: project ? project.active_deployment_id === d.id : undefined,
+    switch_needs_copy: project ? switchNeedsCopy(project, d) : undefined,
   };
 }
 

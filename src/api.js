@@ -1784,7 +1784,7 @@ api.post('/projects/:id/switch', (req, res) => {
     const problem = dnsTargetProblem(p, target);
     if (problem) throw bad(problem);
   }
-  const dbProblem = sharedDbProblem(p, target);
+  const dbProblem = sharedDbProblem(p, target, { copyDb: bool(req.body.syncDb) });
   if (dbProblem) throw bad(dbProblem);
   if (!parseJSON(p.dns_records, []).length) throw bad('Link the Cloudflare DNS records to this project first (project Settings tab)');
   if (!getSetting('cf_token')) throw bad('Add your Cloudflare API token first (Settings)');

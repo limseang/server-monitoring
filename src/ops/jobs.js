@@ -3,7 +3,7 @@ import { get, insert, run, tx, update, now } from '../db.js';
 import { bus } from '../bus.js';
 import { alert, logEvent } from '../events.js';
 import { defineJob } from '../jobs.js';
-import { getProject, getServer, getDeployment, deploymentsOf, parseJSON, sharedDbProblem } from '../models.js';
+import { getProject, getServer, getDeployment, deploymentsOf, parseJSON, sharedDbProblem, switchNeedsCopy } from '../models.js';
 import { probe } from '../health.js';
 import { fmtBytes, sleep } from '../util.js';
 import { connectTo, runRemote, dockerExec, dockerBin, shellScript, shq, asRoot, GIT_NO_WAIT, GIT_TRUST, gitTrack, gitCheckoutCommit, gitHint } from './remote.js';
@@ -74,7 +74,13 @@ defineJob('switch', async (ctx, p) => {
   }
   const source = deploymentsOf(project.id).find((d) => d.id === project.active_deployment_id) || null;
   if (source && source.id === target.id) throw new Error(`${target.server_name} is already the active server`);
-  const dnsProblem = dnsTargetProblem(project, target) || sharedDbProblem(project, target);
+  let fresh = project;
+  if (p.syncDb && switchNeedsCopy(project, target)) {
+    // Both apps used their own database at the last check: make sure that is still so before copying.
+    await checkSharedDb(project.id);
+    fresh = mustProject(project.id);
+  }
+  const dnsProblem = dnsTargetProblem(project, target) || sharedDbProblem(fresh, target, { copyDb: !!p.syncDb });
   if (dnsProblem) throw new Error(dnsProblem); // before maintenance mode / copying, so nothing changes
   const link = `#/projects/${project.id}`;
   const hasDb = !!source && source.db_type !== 'none';
