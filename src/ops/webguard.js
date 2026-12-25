@@ -87,26 +87,30 @@ const HOST = /^(?=.{4,253}$)([a-z0-9_-]+\.)+[a-z][a-z0-9-]+$/i;
 
 /**
  * Which names reach this server without Cloudflare. Pure, for tests.
- * records: every A/AAAA/CNAME record of the zones; sites: names used by the server's websites.
- * → { direct: names of websites (would go down), other: names not known as a website, proxied: names that are fine }
+ * records: every A/AAAA/CNAME record of the zones; sites: names used by the server's websites; linkedIds: records linked
+ * to its projects; dbHosts: outside database access, which must stay "DNS only" (Cloudflare doesn't carry databases).
+ * → { direct: websites (would go down), other: may be a website or not, db: databases, proxied: names that are fine }
  */
-export function classifyRecords(records, sites, ips, linkedIds = new Set()) {
+export function classifyRecords(records, sites, ips, linkedIds = new Set(), dbHosts = []) {
   const site = new Set(sites.map((s) => s.toLowerCase()));
   const isSite = (n) => site.has(n) || [...site].some((s) => s.startsWith('*.') && n.endsWith(s.slice(1)));
   const byName = new Map();
   for (const r of records) byName.set(r.name.toLowerCase(), [...(byName.get(r.name.toLowerCase()) || []), r]);
   // Does this name end up on the server without passing Cloudflare? (follows "DNS only" CNAMEs)
   const exposed = (name, depth = 0) => (byName.get(name) || []).some((r) => !r.proxied && (r.type === 'CNAME' ? depth < 8 && exposed(r.content.toLowerCase(), depth + 1) : ips.includes(r.content)));
-  const out = { direct: [], other: [], proxied: [] };
+  const db = new Set(dbHosts.map((h) => h.toLowerCase()));
+  const out = { direct: [], other: [], db: [], proxied: [] };
   for (const [name, rs] of byName) {
     // A record of a project here counts even while it points to another server: switching here must keep working.
     const linkedGrey = rs.some((r) => linkedIds.has(r.id) && !r.proxied);
-    if (linkedGrey || exposed(name)) (linkedGrey || isSite(name) ? out.direct : out.other).push(name);
-    else if (rs.some((r) => r.proxied && ips.includes(r.content)) || (isSite(name) && rs.some((r) => r.proxied))) out.proxied.push(name);
+    if (linkedGrey || exposed(name)) (db.has(name) ? out.db : isSite(name) ? out.direct : out.other).push(name);
+    else if (rs.some((r) => r.proxied && ips.includes(r.content)) || rs.some((r) => r.proxied && (isSite(name) || linkedIds.has(r.id)))) out.proxied.push(name);
   }
   return out;
 }
 
+/** Host names of outside database access. */
+const dbNames = (projects) => projects.map((p) => parseJSON(p.db_access, null)).filter((a) => a?.host).map((a) => a.host.toLowerCase());
 const projectsOn = (serverId) => all('SELECT * FROM projects WHERE lb_server_id = ? OR id IN (SELECT project_id FROM deployments WHERE server_id = ?)', serverId, serverId);
 
 /** Everything that decides whether it is safe. Changes nothing. */
@@ -128,7 +132,8 @@ export async function previewWebGuard(server, conn0) {
   const projects = projectsOn(server.id);
   const linked = projects.flatMap((p) => parseJSON(p.dns_records, []) || []);
   const nginxNames = out.split('\n').map((l) => l.trim().toLowerCase()).filter((l) => l && !l.startsWith('@@'));
-  const sites = [...new Set([...nginxNames, ...linked.map((r) => r.name.toLowerCase()), ...all('SELECT host FROM domains WHERE server_id = ?', server.id).map((d) => d.host.toLowerCase())])];
+  const dbHosts = dbNames(projects);
+  const sites = [...new Set([...nginxNames, ...projects.flatMap((p) => [p.domain, p.health_host]).filter(Boolean).map((h) => h.toLowerCase()), ...all('SELECT host FROM domains WHERE server_id = ?', server.id).map((d) => d.host.toLowerCase())])];
   const ips = [server.ip, server.ipv6].filter(Boolean);
 
   let records = [];
@@ -142,13 +147,15 @@ export async function previewWebGuard(server, conn0) {
       stop.push(`Could not read your DNS records, so it is not known which sites use Cloudflare: ${e.message}`);
     }
   }
-  const c = classifyRecords(records, sites, ips, new Set(linked.map((r) => r.id)));
+  const c = classifyRecords(records, sites, ips, new Set(linked.map((r) => r.id)), dbHosts);
   if (c.direct.length) stop.push(`Not going through Cloudflare: ${c.direct.join(', ')}. Turn on the orange cloud (Proxied) for ${c.direct.length === 1 ? 'it' : 'them'} first, or visitors can't open ${c.direct.length === 1 ? 'it' : 'them'} any more.`);
-  if (c.other.length) warn.push(`These names point straight to this server: ${c.other.join(', ')}. Fine for mail, SSH or a database. If one of them is a website or an API, it stops working.`);
+  if (c.other.length) warn.push(`Not going through Cloudflare: ${c.other.join(', ')}. For a database, mail or SSH that is right: leave it like that, it keeps working. If one of them is a website or an API, turn on the orange cloud (Proxied) for it first, or it stops working.`);
+  const dbWeb = c.db.filter((h) => nginxNames.includes(h));
+  if (dbWeb.length) warn.push(`${dbWeb.join(', ')} is your database address, but nginx also serves a web page there (phpMyAdmin?). The database keeps working; the page can't be opened any more. Give the page its own name with the orange cloud.`);
 
   // Names nginx answers to that are in none of your Cloudflare zones: ask public DNS.
   const inZone = (h) => zones.some((z) => h === z.name.toLowerCase() || h.endsWith(`.${z.name.toLowerCase()}`));
-  const foreign = sites.filter((h) => HOST.test(h) && !inZone(h)).slice(0, 50);
+  const foreign = sites.filter((h) => HOST.test(h) && !inZone(h) && !dbHosts.includes(h)).slice(0, 50);
   const elsewhere = (await Promise.all(foreign.map(async (h) => {
     const found = await Promise.race([Promise.all([dns.resolve4(h).catch(() => []), dns.resolve6(h).catch(() => [])]), sleep(5000).then(() => [])]);
     return found.flat().some((ip) => ips.includes(ip)) ? h : null;
@@ -163,7 +170,7 @@ export async function previewWebGuard(server, conn0) {
     const top = Object.entries(seen).sort((a, b) => b[1] - a[1]);
     if (top.length) warn.push(`In the last 24 hours ${top.reduce((n, x) => n + x[1], 0).toLocaleString('en')} requests came straight to the server, without Cloudflare (most: ${top.slice(0, 3).map(([ip, n]) => `${ip} ${n}×`).join(', ')}). Usually bots, but check that no app or service of yours uses the server's IP: it will be refused.`);
   }
-  return { on: guardOn(server), stop, warn, proxied: c.proxied.sort(), switchboard_ip: me, servers: serverIps().length };
+  return { on: guardOn(server), stop, warn, proxied: c.proxied.sort(), db: c.db.sort(), direct: [...c.other, ...c.db], switchboard_ip: me, servers: serverIps().length };
 }
 
 /* ------------------------------------------------------------------ checks after */
@@ -246,7 +253,7 @@ sh ${DIR}/on.sh`, { stdin: `${OFF}\n` });
       await undo().catch((e2) => ctx.warn(`Undo failed (${e2.message}); the server undoes it by itself within ${UNDO_AFTER / 60} minutes`));
       throw new Error(`The firewall was NOT turned on, everything is as before: ${e.message}`);
     }
-    update('servers', server.id, { web_guard: JSON.stringify({ at: now() }) });
+    update('servers', server.id, { web_guard: JSON.stringify({ at: now(), direct: plan.direct }) });
     ctx.log(`Everything still answers. ${server.name} now takes web traffic from Cloudflare only.`);
     logEvent('success', `${server.name}: only Cloudflare can reach the web ports now`, { serverId: server.id, jobId: ctx.id, user: ctx.user });
   } finally {
@@ -290,9 +297,15 @@ export async function syncWebGuards() {
   await Promise.all(all('SELECT * FROM servers WHERE web_guard IS NOT NULL').map((s) => syncWebGuard(s).catch((e) => console.error('[web-guard]', s.name, e.message))));
 }
 
-/** Before DNS is changed: a "DNS only" record to a protected server would show visitors nothing. */
+/**
+ * Before DNS is changed: a website on a "DNS only" record to a protected server would show visitors nothing.
+ * Databases, and the names that were accepted as "not a website" when the firewall was turned on, may go there.
+ */
 export function guardDnsProblem(name, ip, proxied) {
   if (proxied || !ip) return null;
-  const s = get('SELECT name FROM servers WHERE web_guard IS NOT NULL AND (ip = ? OR ipv6 = ?)', ip, ip);
-  return s ? `${name} must stay on the orange cloud (Proxied): ${s.name} only accepts visitors through Cloudflare. Turn that off first (${s.name} → Traffic → Protection).` : null;
+  const s = get('SELECT name, web_guard FROM servers WHERE web_guard IS NOT NULL AND (ip = ? OR ipv6 = ?)', ip, ip);
+  if (!s) return null;
+  const n = name.toLowerCase();
+  if ((parseJSON(s.web_guard, {})?.direct || []).includes(n) || dbNames(all('SELECT db_access FROM projects WHERE db_access IS NOT NULL')).includes(n)) return null;
+  return `${name} must stay on the orange cloud (Proxied): ${s.name} only accepts visitors through Cloudflare. Turn that off first (${s.name} → Traffic → Protection).`;
 }
