@@ -57,7 +57,7 @@ import { dbAccessOf, dbAccessProblem, dbAccessIssues, dbDeps, zoneOf, DEFAULT_PO
 import { reloadSchedules, collectMetrics, checkProjectNow, nextRuns, validateCron, nextCleanup } from './monitor.js';
 import { previewGuard, guardOptions, unbanIp } from './ops/sshguard.js';
 import { cleanIp, ipOverview, ipReport, listBlocks, countBlocks, blockReport } from './ops/iplog.js';
-import { blockIp, attackMode, removeShield, listShields, zonesOf, ipKind, parseIpList } from './ops/ddosguard.js';
+import { blockIp, attackMode, removeShield, changeBlock, listShields, zonesOf, ipKind, parseIpList } from './ops/ddosguard.js';
 import { previewWebGuard } from './ops/webguard.js';
 import { toolCatalog, toolsOf, checkTools, installPlan, projectNeeds, missingFor, toolName, templateNeeds, lacking } from './ops/tools.js';
 import { previewCleanup, cleanupOptions, cleanupLabel, getSchedule, setSchedule } from './ops/cleanup.js';
@@ -1245,6 +1245,7 @@ api.post('/servers/:id/protection/web-guard', (req, res) => {
   res.json({ job });
 });
 
+const MAX_BLOCK = 525600; // minutes: a year. 0 = no end
 api.post('/servers/:id/protection/block', async (req, res) => {
   const s = mustServer(req.params.id);
   let ip;
@@ -1255,7 +1256,7 @@ api.post('/servers/:id/protection/block', async (req, res) => {
   }
   if (ip === String(req.ip || '').replace(/^::ffff:/, '')) throw bad('That is your own IP address — you would block yourself');
   try {
-    res.json(await blockIp(s, ip, { minutes: int(req.body?.minutes, 60, 0, 43200), user: who(req) }));
+    res.json(await blockIp(s, ip, { minutes: int(req.body?.minutes, 60, 0, MAX_BLOCK), user: who(req) }));
   } catch (e) {
     throw bad(e.message);
   }
@@ -1298,6 +1299,15 @@ api.get('/ip-blocks', (req, res) => {
 });
 api.get('/ip-blocks/:id/report', (req, res) => res.json({ report: blockReport(toId(req.params.id)) }));
 
+api.patch('/shields/:id', async (req, res) => {
+  const minutes = Number(req.body?.minutes);
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > MAX_BLOCK) throw bad('Choose for how long to block it');
+  try {
+    res.json(await changeBlock(toId(req.params.id), { minutes, user: who(req) }));
+  } catch (e) {
+    throw bad(e.message);
+  }
+});
 api.delete('/shields/:id', async (req, res) => {
   try {
     await removeShield(toId(req.params.id), { user: who(req) });

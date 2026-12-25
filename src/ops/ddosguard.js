@@ -77,7 +77,8 @@ export function zonesOf(serverId) {
 const pub = (r) => ({ ...r, zones: parseJSON(r.zones, []) });
 export const listShields = () => all('SELECT * FROM shields ORDER BY id DESC').map(pub);
 const until = (minutes) => (minutes ? new Date(Date.now() + minutes * 60000).toISOString() : null);
-const forText = (minutes) => (minutes ? `for ${minutes} minutes` : 'until you unblock it');
+const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const forText = (m) => (!m ? 'until you unblock it' : `for ${m % 1440 === 0 ? count(m / 1440, 'day') : m % 60 === 0 ? count(m / 60, 'hour') : count(m, 'minute')}`);
 const zonePath = (id) => `/zones/${encodeURIComponent(id)}/firewall/access_rules/rules`;
 
 function friendly(e, permission) {
@@ -132,6 +133,25 @@ async function doBlock(server, ip, { minutes = 60, reason = '', user = null, aut
   return { zones: done.map((z) => z.name), added, errors };
 }
 
+/** Give a block another end: minutes from now, 0 = until unblocked. The Cloudflare rule itself has no end, so it stays as it is. */
+export const changeBlock = (id, { minutes = 0, user = null } = {}) =>
+  serial(async () => {
+    const s = get("SELECT * FROM shields WHERE id = ? AND kind = 'ip'", id);
+    if (!s) throw new Error('This block has just ended. Block the IP again');
+    let errors = [];
+    if (s.error) {
+      // It was being unblocked and that worked only in some zones: block it in all of them again.
+      const server = getServer(s.server_id);
+      if (server) errors = (await doBlock(server, s.target, { minutes, user, reason: s.reason, auto: true })).errors;
+    }
+    const end = until(minutes);
+    update('shields', id, { expires_at: end, error: null });
+    run('UPDATE ip_blocks SET until_at = ?, changed_at = ?, changed_by = ? WHERE ip = ? AND ended_at IS NULL', end, now(), user, s.target);
+    logEvent('warn', `Block of ${s.target} changed: ${minutes ? `${forText(minutes)} from now` : forText(0)}`, { serverId: s.server_id, user });
+    bus.emit('state', { serverId: s.server_id });
+    return { expires_at: end, errors };
+  });
+
 /** Under Attack mode for one zone; the old security level comes back when it ends. */
 export const attackMode = (server, zoneId, opts = {}) =>
   serial(async () => {
@@ -156,6 +176,7 @@ export const removeShield = (id, opts = {}) => serial(() => doRemove(id, opts));
 async function doRemove(id, { user = null, expired = false } = {}) {
   const s = get('SELECT * FROM shields WHERE id = ?', id);
   if (!s) return;
+  if (expired && (!s.expires_at || s.expires_at > now())) return; // got more time meanwhile
   const left = [];
   const errors = [];
   const zones = parseJSON(s.zones, []);

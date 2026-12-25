@@ -176,7 +176,7 @@ async function read(server, ip) {
 }
 
 /* ------------------------------------------------------------------ block history */
-const COLS = 'b.id, b.ip, b.server_id, b.server_name, b.zones, b.reason, b.user, b.blocked_at, b.until_at, b.ended_at, b.ended_by, b.ended_how, b.report IS NOT NULL AS has_report';
+const COLS = 'b.id, b.ip, b.server_id, b.server_name, b.zones, b.reason, b.user, b.blocked_at, b.until_at, b.ended_at, b.ended_by, b.ended_how, b.changed_at, b.changed_by, b.report IS NOT NULL AS has_report';
 export function listBlocks({ ip = null, before = null, limit = 50 } = {}) {
   const rows = all(`SELECT ${COLS} FROM ip_blocks b WHERE (?1 IS NULL OR b.ip = ?1) AND (?2 IS NULL OR b.id < ?2) ORDER BY b.id DESC LIMIT ?3`, ip, before, limit);
   return rows.map((b) => ({ ...b, zones: parseJSON(b.zones, []), has_report: !!b.has_report }));

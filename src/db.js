@@ -510,6 +510,11 @@ const MIGRATIONS = [
       (SELECT json_group_array(json_extract(value, '$.name')) FROM json_each(shields.zones)), reason, user, created_at, expires_at
     FROM shields WHERE kind = 'ip' ORDER BY id;
   `,
+  // v28: who changed the time of a block
+  `
+  ALTER TABLE ip_blocks ADD COLUMN changed_at TEXT;
+  ALTER TABLE ip_blocks ADD COLUMN changed_by TEXT;
+  `,
 ];
 
 const current = db.prepare('PRAGMA user_version').get().user_version;

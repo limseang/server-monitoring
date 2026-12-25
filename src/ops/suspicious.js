@@ -125,7 +125,7 @@ export async function checkSuspicious(server, me = null) {
   const list = (xs) => xs.slice(0, 10).map((f) => `• ${f.ip}: ${f.why}`).join('\n') + (xs.length > 10 ? `\n…and ${xs.length - 10} more` : '');
   if (blocked.length) {
     const what = blocked.length === 1 ? `${blocked[0].ip} for ${minutes} minutes: ${blocked[0].why}` : `${blocked.length} IPs for ${minutes} minutes:\n${list(blocked)}`;
-    alert('warn', `Suspicious on ${server.name}: blocked ${what}`, { serverId: server.id, link: blocked.length === 1 ? link(blocked[0].ip) : `#/servers/${server.id}?traffic=1` });
+    alert('warn', `Suspicious on ${server.name}: blocked ${what}\nClick to see what it did, block it longer or unblock it`, { serverId: server.id, link: blocked.length === 1 ? link(blocked[0].ip) : `#/servers/${server.id}?traffic=1` });
   }
   if (failed.length && once(`failed:${server.id}`, 30 * 60000)) {
     alert('error', `Suspicious on ${server.name}, but could NOT block: ${failed[0].error}\n${list(failed)}`, { serverId: server.id, link: link(failed[0].ip) });
