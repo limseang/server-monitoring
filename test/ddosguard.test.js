@@ -154,6 +154,16 @@ test('Under Attack mode puts the old level back, but not over a change made in C
   assert.equal(cf.level, 'low');
 });
 
-test('cloudflareOnlyRules finds allow-lists that would lock visitors out', () => {
-  assert.deepEqual(g.cloudflareOnlyRules('@@found nginx\n    allow 173.245.48.0/20;\n  allow 10.0.0.0/8;\n 162.158.0.0/15 1;'), ['allow 173.245.48.0/20;', '162.158.0.0/15 1;']);
+test('cloudflareOnlyRules: allow lines stop it, geo lists are found where they can be fixed', () => {
+  const dump = (...files) => ['@@found nginx', ...files.flatMap(([p, t]) => [`# configuration file ${p}:`, t])].join('\n');
+  const r = g.cloudflareOnlyRules(
+    dump(
+      ['/etc/nginx/nginx.conf', '# allow 173.245.48.0/20;\ngeo $remote_addr $a {\n default 0;\n 162.158.0.0/15 1;\n}\ngeo $realip_remote_addr $ok { 162.158.0.0/15 1; }\ngeo $office { 198.51.100.0/24 1; }'],
+      ['/etc/nginx/conf.d/m.conf', 'geo $b\n{ include /etc/nginx/cf.list; }\nserver { allow 10.0.0.0/8; }'],
+      ['/etc/nginx/cf.list', '173.245.48.0/20 1;'],
+    ),
+  );
+  assert.deepEqual(r.allow, []);
+  assert.deepEqual(r.geo.map((x) => [x.path, x.name]), [['/etc/nginx/nginx.conf', 'a'], ['/etc/nginx/conf.d/m.conf', 'b']]);
+  assert.equal(g.cloudflareOnlyRules(dump(['/x', 'location / { allow 173.245.48.0/20; deny all; }'])).allow.length, 1);
 });
