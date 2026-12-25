@@ -9,6 +9,7 @@ import http from 'node:http';
 // A fake Telegram Bot API: records calls, hands out the button presses we queue.
 const calls = [];
 let updates = [];
+let slow = 0; // ms before sendMessage answers
 const tg = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -20,7 +21,7 @@ const tg = http.createServer((req, res) => {
     if (method === 'sendMessage') result = { message_id: 77, chat: { id: 42 } };
     if (method === 'getUpdates') result = updates;
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ ok: true, result }));
+    setTimeout(() => res.end(JSON.stringify({ ok: true, result })), method === 'sendMessage' ? slow : 0);
   });
 });
 await new Promise((r) => tg.listen(0, '127.0.0.1', r));
@@ -75,13 +76,14 @@ test('on: waits for the Telegram button, ignores a forged press, then runs', asy
   assert.equal(getJob(j.id).status, 'success');
   assert.ok(ran.includes(j.id));
   assert.match(getJob(j.id).log, /Approved by @me \(Telegram\)/);
-  assert.ok(calls.some((c) => c.method === 'editMessageText' && /Approved by @me/.test(c.body.text)));
+  await until(() => calls.some((c) => c.method === 'editMessageText' && /Approved by @me/.test(c.body.text))); // sent without waiting
   // Never confirms updates it did not need to (another program may read the same bot).
   assert.ok(calls.filter((c) => c.method === 'getUpdates').every((c) => c.body.offset === undefined));
   updates = [];
 });
 
 test('on: rejected from the dashboard → cancelled, never built', async () => {
+  slow = 300; // rejected while the Telegram message is still being sent
   const j = enqueue({ type: 'deploy', title: 'Deploy C', params: {} });
   await until(() => isWaiting(j.id));
   assert.equal(answer(j.id, false, 'popcorn'), true);

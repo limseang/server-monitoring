@@ -46,6 +46,8 @@ export const DEFAULTS = {
   ddos_auto_block: 0, // 1 = block a flooding IP in Cloudflare without asking
   ddos_auto_requests: 3000, // …when it makes this many requests in 5 min (phones on one mobile network can share an IP)
   ddos_block_minutes: 60, // …for this long
+  ddos_auto_suspicious: 1, // 1 = block an IP that behaves like an attacker (ops/suspicious.js) without asking, and send an alert
+  ddos_suspicious_minutes: 10, // …for this long
   ddos_allow_ips: '', // never blocked: your office, payment provider callbacks…
 };
 

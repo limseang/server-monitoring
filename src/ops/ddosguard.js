@@ -191,12 +191,15 @@ export async function sweepShields() {
   for (const s of all('SELECT id FROM shields WHERE expires_at IS NOT NULL AND expires_at <= ?', now())) await removeShield(s.id, { expired: true }).catch(() => {});
 }
 
+/** Somebody unblocked it in the last 24 hours: automatic blocking leaves it alone. */
+export const unblockedByHand = (ip) => !!get("SELECT id FROM ip_blocks WHERE ip = ? AND ended_how = 'user' AND ended_at > ?", ip, new Date(Date.now() - 864e5).toISOString());
+
 /** From the traffic check: block a flooding visitor by itself (only when turned on in Settings). */
-export async function autoBlock(server, ip, count) {
-  const minutes = Number(getSetting('ddos_block_minutes')) || 60;
+export async function autoBlock(server, ip, count, minutes = 60) {
   const link = `#/servers/${server.id}?traffic=1&ip=${ip}`;
   const what = `one IP (${ip}) made ${count} requests in 5 minutes`;
   try {
+    if (unblockedByHand(ip)) throw new Error('it was unblocked by hand in the last 24 hours');
     const r = await blockIp(server, ip, { minutes, reason: `${count} requests in 5 minutes on ${server.name}`, auto: true });
     if (!r.added) return;
     alert('warn', `Unusual on ${server.name}: ${what} — blocked automatically in Cloudflare (${r.zones.join(', ')}) for ${minutes} minutes.${r.errors.length ? ` Not everywhere: ${r.errors.join('; ')}` : ''}`, { serverId: server.id, link });

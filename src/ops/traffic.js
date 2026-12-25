@@ -8,6 +8,8 @@ import { asRoot, dockerBin } from './remote.js';
 import { isoAgo } from '../util.js';
 import { lbLogPath } from '../lb/nginx.js';
 import { autoBlock, ipKind } from './ddosguard.js';
+import { switchboardIp } from './sshguard.js';
+import { watchRow, checkSuspicious } from './suspicious.js';
 
 /**
  * Traffic: every minute Switchboard reads what is NEW in each server's nginx access logs (it
@@ -86,14 +88,15 @@ const hllFrom = (b64) => (b64 ? new Uint8Array(Buffer.from(b64, 'base64')) : new
 const hllTo = (reg) => Buffer.from(reg).toString('base64');
 const topN = (o, n = 25) => Object.fromEntries(Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, n));
 
-/** Fold parsed lines into per-minute buckets. */
-export function aggregate(lines) {
+/** Fold parsed lines into per-minute buckets. each: called with every parsed line. */
+export function aggregate(lines, each = null) {
   const mins = new Map();
   for (const line of lines) {
     const r = parseLine(line);
     if (!r || SELF_UA.test(r.ua)) continue;
     let b = mins.get(r.minute);
     if (!b) mins.set(r.minute, (b = { req: 0, s2: 0, s3: 0, s4: 0, s5: 0, bytes: 0, rt_sum: 0, rt_n: 0, p: {}, i: {}, u: {}, c: {}, h: new Uint8Array(HLL_M) }));
+    each?.(r);
     b.req++;
     hllAdd(b.h, r.ip);
     const cls = Math.floor(r.status / 100);
@@ -278,6 +281,7 @@ async function readTraffic(server) {
         .map((l) => l.trim().match(/^(file|docker|auth|journal) (.+)$/))
         .filter(Boolean)
         .map((m) => ({ type: m[1], path: m[2] }));
+      st.me = await switchboardIp(conn);
       st.discovered_at = new Date().toISOString();
     }
     // A project's LB log is known by its file name — also lines still unread when its load balancer was just
@@ -314,7 +318,7 @@ async function readTraffic(server) {
       else if (cur === 'auth' && /sshd.*(Failed password|Invalid user|authentication failure)/.test(line)) sshFails++;
       else if (cur === 'journal' && /^\d+$/.test(line.trim())) sshFails += Number(line.trim());
     }
-    const mins = aggregate(lines);
+    const mins = aggregate(lines, (row) => watchRow(server.id, row));
     for (const b of mins.values()) total += b.req;
     saveMinutes(server.id, mins, sshFails, new Date(nowSec * 1000).toISOString().slice(0, 16));
     for (const [projectId, ls] of lbLines) saveLb(projectId, aggregateLb(ls));
@@ -329,6 +333,7 @@ async function readTraffic(server) {
     update('servers', server.id, { traffic_state: JSON.stringify(st) });
   }
   checkUnusual(getServer(server.id));
+  await checkSuspicious(getServer(server.id), st.me).catch((e) => console.error('[suspicious]', e.message));
   return total;
 }
 
@@ -399,15 +404,18 @@ export function checkUnusual(server) {
     else findings.push({ kind: 'ssh', level: 'warn', text: `${ssh} failed SSH logins in 5 minutes — someone is guessing passwords. Click to protect SSH (fail2ban, password login off)` });
   }
 
-  if (Number(getSetting('ddos_auto_block'))) {
+  const flood = Number(getSetting('ddos_auto_block'));
+  if (flood || Number(getSetting('ddos_auto_suspicious'))) {
+    const minutes = Number(getSetting(flood ? 'ddos_block_minutes' : 'ddos_suspicious_minutes')) || 10;
+    const me = parseJSON(server.traffic_state, {})?.me;
     const limit = Number(getSetting('ddos_auto_requests')) || 3000;
-    for (const [ip, n] of visitors.filter((v) => v[1] >= limit).slice(0, 10)) {
+    for (const [ip, n] of visitors.filter((v) => v[1] >= limit && v[0] !== me).slice(0, 10)) {
       const i = findings.findIndex((f) => f.kind === `ip:${ip}`);
       if (i >= 0) findings.splice(i, 1); // autoBlock sends its own alert
       const key = `${server.id}:auto:${ip}`;
-      if (Date.now() - (cooldown.get(key) || 0) < COOLDOWN_MS) continue;
+      if (Date.now() - (cooldown.get(key) || 0) < Math.min(COOLDOWN_MS, minutes * 60000)) continue;
       cooldown.set(key, Date.now());
-      autoBlock(server, ip, n);
+      autoBlock(server, ip, n, minutes);
     }
   }
 

@@ -42,6 +42,7 @@ const g = await import('../src/ops/ddosguard.js');
 const { checkUnusual } = await import('../src/ops/traffic.js');
 
 setSetting('cf_token', 'x');
+setSetting('ddos_auto_suspicious', 0); // has its own tests
 let n = 0;
 /** A server that is live for a project in zone z1. */
 function liveServer(name) {
@@ -96,7 +97,8 @@ test('a real visitor: alert only while automatic blocking is off, blocked when o
   setSetting('ddos_auto_requests', 3000);
   checkUnusual(s);
   checkUnusual(s);
-  await settle();
+  for (const end = Date.now() + 10000; Date.now() < end && !/blocked automatically/.test(lastEvent(s).message); ) await settle();
+  await settle(); // a second block would show up now
   setSetting('ddos_auto_block', 0);
   assert.deepEqual([...cf.rules.values()].map((r) => [r.mode, r.configuration.value]), [['block', '8.8.8.8']]);
   assert.match(lastEvent(s).message, /blocked automatically/);
