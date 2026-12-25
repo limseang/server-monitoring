@@ -43,6 +43,7 @@ export async function waitForApproval(ctx, { title, user }) {
   const text = [`✋ Deploy waits for your OK`, title, user ? `Started by: ${user}` : null, base ? `${base}/#/jobs/${id}` : null].filter(Boolean).join('\n');
   const w = { nonce: crypto.randomBytes(4).toString('hex'), text, chatId: getSetting('telegram_chat_id'), messageId: null };
   const done = new Promise((resolve, reject) => Object.assign(w, { resolve, reject }));
+  done.catch(() => {}); // rejected while the Telegram message is still being sent: `await done` below reports it
   waiting.set(id, w);
   ctx.log('✋ Waiting for your OK before building — press Approve in Telegram or on this page');
   if (telegramReady()) {
