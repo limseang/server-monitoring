@@ -225,7 +225,7 @@ function saveMinutes(serverId, mins, sshFails, nowMinute) {
 }
 
 /* ------------------------------------------------------------------ reading the server */
-const DISCOVER = `
+export const DISCOVER = `
 { command -v nginx >/dev/null 2>&1 && nginx -T 2>/dev/null | awk '$1=="access_log" {print $2}' | tr -d ';'; [ -f /var/log/nginx/access.log ] && echo /var/log/nginx/access.log; } | grep '^/' | sort -u | while read -r f; do [ -f "$f" ] && echo "file $f"; done
 docker ps --format '{{.Names}}' 2>/dev/null | grep -qx ${EDGE} && echo "docker ${EDGE}"
 [ -f /var/log/auth.log ] && echo "auth /var/log/auth.log"
@@ -383,7 +383,7 @@ export function checkUnusual(server) {
   const [topIp, topCount] = visitors[0] || [];
   const ipPct = Number(getSetting('traffic_ip_pct')) || 40;
   if (topIp && topCount >= 300 && req5 && (topCount / req5) * 100 >= ipPct) {
-    findings.push({ kind: `ip:${topIp}`, level: 'warn', text: `one IP (${topIp}) made ${topCount} requests in 5 minutes — ${Math.round((topCount / req5) * 100)}% of all traffic. Click to block it if it's not you` });
+    findings.push({ kind: `ip:${topIp}`, level: 'warn', text: `one IP (${topIp}) made ${topCount} requests in 5 minutes — ${Math.round((topCount / req5) * 100)}% of all traffic. Click to see what it does and block it` });
   }
   // nginx logs Cloudflare's address instead of the visitor's: nobody to block, but a real attacker would be hidden.
   const settling = server.real_ip && Date.now() - Date.parse(server.real_ip) < 10 * 60000;
@@ -416,7 +416,7 @@ export function checkUnusual(server) {
     if (Date.now() - (cooldown.get(key) || 0) < (f.cooldown || COOLDOWN_MS)) continue;
     cooldown.set(key, Date.now());
     const tail = live.length && f.kind !== 'ssh' && f.level !== 'info' ? ` ${server.name} is LIVE for ${live.map((p) => p.name).join(', ')} — switch to a standby if it gets worse.` : '';
-    const link = f.kind === 'ssh' ? `#/servers/${server.id}?protect-ssh=1` : /^(ip:|cf-ips|spike)/.test(f.kind) ? `#/servers/${server.id}?traffic=1` : live.length ? `#/projects/${live[0].id}` : `#/servers/${server.id}`;
+    const link = f.kind === 'ssh' ? `#/servers/${server.id}?protect-ssh=1` : /^(ip:|cf-ips|spike)/.test(f.kind) ? `#/servers/${server.id}?traffic=1${f.kind.startsWith('ip:') ? `&ip=${f.kind.slice(3)}` : ''}` : live.length ? `#/projects/${live[0].id}` : `#/servers/${server.id}`;
     alert(f.level, `Unusual on ${server.name}: ${f.text}.${tail}`, { serverId: server.id, link });
   }
   if (findings.length) bus.emit('state', {});

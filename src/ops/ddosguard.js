@@ -117,8 +117,16 @@ async function doBlock(server, ip, { minutes = 60, reason = '', user = null, aut
   if (!done.length) throw new Error(errors.join('; '));
   // Asked again while blocked: the longer of the two times counts.
   const exp = until(minutes);
-  if (old) update('shields', old.id, { zones: JSON.stringify(done), expires_at: !exp || !old.expires_at ? null : exp > old.expires_at ? exp : old.expires_at });
-  else insert('shields', { kind: 'ip', target: ip, server_id: server.id, zones: JSON.stringify(done), reason, user, created_at: now(), expires_at: exp });
+  const names = JSON.stringify(done.map((z) => z.name));
+  if (old) {
+    const end = !exp || !old.expires_at ? null : exp > old.expires_at ? exp : old.expires_at;
+    update('shields', old.id, { zones: JSON.stringify(done), expires_at: end });
+    run('UPDATE ip_blocks SET zones = ?, until_at = ? WHERE ip = ? AND ended_at IS NULL', names, end, ip);
+  } else {
+    insert('shields', { kind: 'ip', target: ip, server_id: server.id, zones: JSON.stringify(done), reason, user, created_at: now(), expires_at: exp });
+    const id = insert('ip_blocks', { ip, server_id: server.id, server_name: server.name, zones: names, reason, user, blocked_at: now(), until_at: exp });
+    bus.emit('ip-blocked', { id, ip, serverId: server.id }); // iplog.js keeps what it did
+  }
   if (added && !auto) logEvent('warn', `${ip} blocked in Cloudflare (${done.map((z) => z.name).join(', ')}) ${forText(minutes)}`, { serverId: server.id, user });
   bus.emit('state', { serverId: server.id });
   return { zones: done.map((z) => z.name), added, errors };
@@ -173,6 +181,7 @@ async function doRemove(id, { user = null, expired = false } = {}) {
     throw new Error(msg);
   }
   run('DELETE FROM shields WHERE id = ?', id);
+  if (s.kind === 'ip') run('UPDATE ip_blocks SET ended_at = ?, ended_by = ?, ended_how = ? WHERE ip = ? AND ended_at IS NULL', now(), user, expired ? 'time' : 'user', s.target);
   logEvent('info', expired ? `${what} — time is over` : what, { serverId: s.server_id, user });
   bus.emit('state', { serverId: s.server_id });
 }
@@ -185,7 +194,7 @@ export async function sweepShields() {
 /** From the traffic check: block a flooding visitor by itself (only when turned on in Settings). */
 export async function autoBlock(server, ip, count) {
   const minutes = Number(getSetting('ddos_block_minutes')) || 60;
-  const link = `#/servers/${server.id}?traffic=1`;
+  const link = `#/servers/${server.id}?traffic=1&ip=${ip}`;
   const what = `one IP (${ip}) made ${count} requests in 5 minutes`;
   try {
     const r = await blockIp(server, ip, { minutes, reason: `${count} requests in 5 minutes on ${server.name}`, auto: true });

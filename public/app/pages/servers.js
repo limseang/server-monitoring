@@ -230,6 +230,8 @@ export const ServerPage = {
       }
       // From a "one IP makes most requests" alert: #/servers/<id>?traffic=1 opens the Traffic tab.
       if (v && /[?&]traffic=1/.test(location.hash)) {
+        const ip = location.hash.match(/[?&]ip=([0-9a-fA-F.:]+)/)?.[1];
+        if (ip) openDialog('ip', { server: v, ip });
         history.replaceState(null, '', `#/servers/${v.id}`);
         tab.value = 'traffic';
       }

@@ -1,13 +1,12 @@
 import { ref, computed, watch, onMounted } from '/vendor/vue.js';
 import { store, http, toast, confirmBox, runJob, fmtDate, openDialog, closeDialog, showJob } from './lib.js';
 import { Modal } from './components.js';
+import { askBlock, BLOCK_TIMES as TIMES } from './ipview.js';
 
 /* ------------------------------------------------------------------ flood protection (server → Traffic) */
-const TIMES = [[60, '1 hour'], [1440, '24 hours'], [10080, '7 days'], [0, 'until I unblock it']];
-
 export const ProtectionCard = {
   props: { server: Object },
-  setup(props, { expose }) {
+  setup(props) {
     const p = ref(null);
     const busy = ref(false);
     const minutes = ref(60);
@@ -36,20 +35,11 @@ export const ProtectionCard = {
         load();
       }
     }
-    const zoneNames = computed(() => (p.value?.zones || []).map((z) => z.name).join(', '));
-    const timeText = () => TIMES.find((t) => t[0] === minutes.value)[1];
-    async function block(addr) {
-      const a = String(addr || '').trim();
-      if (!a) return;
-      const ok = await confirmBox({
-        title: `Block ${a}?`,
-        message: `Cloudflare refuses every request from ${a} to all sites in ${zoneNames.value || 'the linked zones'} (${timeText()}).\n\nPeople on one mobile network or office can share an IP: they are blocked together.`,
-        confirmText: 'Block',
-        danger: true,
-      });
-      if (ok && (await act(() => http.post(`${base}/block`, { ip: a, minutes: minutes.value }), `${a} is blocked`))) ip.value = '';
+    async function block() {
+      if (await askBlock(props.server, ip.value, minutes.value)) ip.value = '';
+      load();
     }
-    const remove = (s) => act(() => http.del(`/shields/${s.id}`), s.kind === 'ip' ? `${s.target} unblocked` : 'Under Attack mode is off');
+    const remove = (s) => act(() => http.del(`/shields/${s.id}`), 'Under Attack mode is off');
     async function attack(z) {
       const ok = await confirmBox({
         title: `Under Attack mode for ${z.name}?`,
@@ -76,7 +66,6 @@ export const ProtectionCard = {
       if (ok) runJob(http.post(`${base}/web-guard`, { remove: true }));
     }
     const attackOn = (z) => p.value.attack.find((a) => a.target === z.zone_id);
-    expose({ block });
     return { p, busy, minutes, ip, TIMES, block, remove, attack, attackOn, realIp, webGuard, webGuardOff, fmtDate };
   },
   template: `
@@ -100,13 +89,9 @@ export const ProtectionCard = {
       <div v-if="!p.has_token || !p.zones.length" class="alert alert-info"><span class="alert-icon">ℹ</span><span>Blocking happens in Cloudflare: {{ !p.has_token ? 'connect Cloudflare in Settings first.' : 'link the DNS records of a project on this server first (project → Settings).' }}</span></div>
       <template v-else>
         <div class="admin-only row gap-8 wrap">
-          <input v-model="ip" class="code" placeholder="IP address to block" style="max-width:240px" @keydown.enter="block(ip)">
+          <input v-model="ip" class="code" placeholder="IP address to block" style="max-width:240px" @keydown.enter="block()">
           <select v-model.number="minutes" style="max-width:170px" aria-label="Block for"><option v-for="t in TIMES" :key="t[0]" :value="t[0]">{{ t[1] }}</option></select>
-          <button class="btn btn-sm btn-danger" :disabled="busy || !ip.trim()" @click="block(ip)">Block</button>
-        </div>
-        <div v-for="b in p.blocked" :key="b.id" class="row between wrap gap-8">
-          <span class="small"><span class="badge badge-red">blocked</span> <span class="mono">{{ b.target }}</span> <span class="muted">in {{ b.zones.map(z => z.name).join(', ') }} · {{ b.expires_at ? 'until ' + fmtDate(b.expires_at) : 'no end' }} · {{ b.user || 'automatic' }}</span><span v-if="b.error" class="text-amber"><br>{{ b.error }}</span></span>
-          <button class="admin-only btn btn-xs" :disabled="busy" @click="remove(b)">Unblock</button>
+          <button class="btn btn-sm btn-danger" :disabled="busy || !ip.trim()" @click="block()">Block</button>
         </div>
         <div v-for="z in p.zones" :key="z.zone_id" class="row between wrap gap-8">
           <span class="small"><b>Under Attack mode</b> · {{ z.name }} <span class="badge" :class="attackOn(z) ? 'badge-red' : 'badge-gray'">{{ attackOn(z) ? 'on' : 'off' }}</span><br><span class="hint">{{ attackOn(z) ? (attackOn(z).expires_at ? 'Ends by itself ' + fmtDate(attackOn(z).expires_at) + '.' : 'On until you turn it off.') : 'Last resort for a flood from many IPs. Stops mobile apps and APIs while it is on.' }}</span><span v-if="attackOn(z)?.error" class="text-amber small"><br>{{ attackOn(z).error }}</span></span>

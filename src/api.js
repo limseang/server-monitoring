@@ -56,6 +56,7 @@ import { getBilling, billingPublic, allBilling, monthlyTotals, billingByServer, 
 import { dbAccessOf, dbAccessProblem, dbAccessIssues, dbDeps, zoneOf, DEFAULT_PORTS, PROXY_IMAGE } from './ops/dbaccess.js';
 import { reloadSchedules, collectMetrics, checkProjectNow, nextRuns, validateCron, nextCleanup } from './monitor.js';
 import { previewGuard, guardOptions, unbanIp } from './ops/sshguard.js';
+import { cleanIp, ipOverview, ipReport, listBlocks, countBlocks, blockReport } from './ops/iplog.js';
 import { blockIp, attackMode, removeShield, listShields, zonesOf, ipKind, parseIpList } from './ops/ddosguard.js';
 import { previewWebGuard } from './ops/webguard.js';
 import { toolCatalog, toolsOf, checkTools, installPlan, projectNeeds, missingFor, toolName, templateNeeds, lacking } from './ops/tools.js';
@@ -1246,7 +1247,12 @@ api.post('/servers/:id/protection/web-guard', (req, res) => {
 
 api.post('/servers/:id/protection/block', async (req, res) => {
   const s = mustServer(req.params.id);
-  const ip = str(req.body?.ip, 64);
+  let ip;
+  try {
+    ip = cleanIp(str(req.body?.ip, 64));
+  } catch (e) {
+    throw bad(e.message);
+  }
   if (ip === String(req.ip || '').replace(/^::ffff:/, '')) throw bad('That is your own IP address — you would block yourself');
   try {
     res.json(await blockIp(s, ip, { minutes: int(req.body?.minutes, 60, 0, 43200), user: who(req) }));
@@ -1264,6 +1270,33 @@ api.post('/servers/:id/protection/attack-mode', async (req, res) => {
   }
   res.json({ ok: true });
 });
+
+/* One IP: how much, what it asked for (nginx logs over SSH), and the history of every block. */
+const ipParam = (req) => {
+  try {
+    return cleanIp(str(req.query.ip, 64));
+  } catch (e) {
+    throw bad(e.message);
+  }
+};
+api.get('/servers/:id/ip', (req, res) => {
+  const minutes = [60, 1440, 10080].includes(Number(req.query.minutes)) ? Number(req.query.minutes) : 1440;
+  const s = mustServer(req.params.id);
+  res.json({ ...ipOverview(s.id, ipParam(req), minutes), web_guard: !!s.web_guard });
+});
+api.get('/servers/:id/ip/log', async (req, res) => {
+  const s = mustServer(req.params.id);
+  const ip = ipParam(req);
+  try {
+    res.json({ ok: true, report: await ipReport(s, ip) });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
+});
+api.get('/ip-blocks', (req, res) => {
+  res.json({ ...countBlocks(), now: listShields().filter((s) => s.kind === 'ip').map((s) => ({ ...s, server_name: getServer(s.server_id)?.name })), blocks: listBlocks({ before: req.query.before ? toId(req.query.before) : null, limit: 20 }) });
+});
+api.get('/ip-blocks/:id/report', (req, res) => res.json({ report: blockReport(toId(req.params.id)) }));
 
 api.delete('/shields/:id', async (req, res) => {
   try {
