@@ -5,6 +5,7 @@ import { bus } from '../bus.js';
 import { alert, logEvent } from '../events.js';
 import { deploymentsOf, getProject, getServer, parseJSON } from '../models.js';
 import * as cf from '../cloudflare.js';
+import { guardDnsProblem } from './webguard.js';
 
 const ipFor = (record, dep) => (record.type === 'AAAA' ? dep.server_ipv6 : dep.server_ip);
 
@@ -44,6 +45,8 @@ export async function pointDnsTo(ctx, project, dep) {
         ctx?.log(`DNS ${r.type} ${cur.name} already points to ${want}`);
         continue;
       }
+      const closed = guardDnsProblem(cur.name, want, cur.proxied);
+      if (closed) throw new Error(closed);
       await cf.updateRecord(r.zone_id, r.id, { content: want });
       changed.push({ r, old: cur.content });
       const how = cur.proxied ? 'proxied → takes effect in seconds' : `DNS only, TTL ${cur.ttl === 1 ? 'auto' : `${cur.ttl}s`}`;
@@ -174,6 +177,8 @@ export async function setRecord(project, recordId, { content, proxied }) {
     patch.proxied = !!proxied;
   }
   if (!Object.keys(patch).length) return { before, after: before, changed: false };
+  const closed = guardDnsProblem(before.name, patch.content ?? before.content, patch.proxied ?? before.proxied);
+  if (closed) throw new Error(closed);
   const after = await cf.updateRecord(rec.zone_id, rec.id, patch);
   return { before, after, changed: true };
 }

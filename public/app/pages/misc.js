@@ -369,6 +369,12 @@ export const SettingsPage = {
             <div class="field"><label>One IP makes more than (%)</label><input type="number" v-model.number="f.traffic_ip_pct"></div>
             <div class="field"><label>Failed SSH logins in 5 min</label><input type="number" v-model.number="f.traffic_ssh_fails"></div>
           </div>
+          <label class="check"><input type="checkbox" :checked="!!f.ddos_auto_block" @change="f.ddos_auto_block = $event.target.checked ? 1 : 0"><span class="check-text"><b>Block a flooding IP in Cloudflare automatically</b><span class="hint">Needs Real visitor IPs on (server → Traffic → Protection). Phones on one mobile network can share an IP, so keep the limit high. The API token needs Zone · Firewall Services · Edit.</span></span></label>
+          <div class="form-row-3">
+            <div class="field"><label>Block at (requests in 5 min)</label><input type="number" min="300" v-model.number="f.ddos_auto_requests"></div>
+            <div class="field"><label>Block for (minutes)</label><input type="number" min="30" v-model.number="f.ddos_block_minutes"></div>
+            <div class="field"><label>Never block these IPs</label><input v-model="f.ddos_allow_ips" class="code" placeholder="203.0.113.5 198.51.100.0/24"></div>
+          </div>
           <div class="form-row-3">
             <div class="field"><label>Warn when standby data is older than (h)</label><input type="number" v-model.number="f.stale_alert_hours"></div>
             <div class="field"><label>Keep health history (days)</label><input type="number" v-model.number="f.history_days"></div>

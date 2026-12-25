@@ -20,6 +20,8 @@ import { pollAllCi } from './ops/ci.js';
 import { startCiPulse, stopCiPulse } from './ops/cipulse.js';
 import { runDueHeld } from './ops/deployplan.js';
 import { collectAllTraffic, pruneTraffic } from './ops/traffic.js';
+import { sweepShields } from './ops/ddosguard.js';
+import { guardOn, syncWebGuard, syncWebGuards } from './ops/webguard.js';
 import { recordUsage, pruneUsage } from './ops/usage.js';
 import { cleanupLocal } from './ops/backupstore.js';
 import { getSchedules, scheduledCleanup } from './ops/cleanup.js';
@@ -96,7 +98,8 @@ async function evaluateLb(project) {
 }
 
 /** Auto-failover: active server down + a healthy standby exists → switch (no DB copy). */
-function evaluateFailover(projectId) {
+const recheckedAt = new Map(); // deploymentId → last time the firewall was ruled out
+async function evaluateFailover(projectId) {
   const project = getProject(projectId);
   if (isLb(project)) return evaluateLb(project); // the load balancer takes unhealthy servers out instead
   if (!project?.auto_failover || !project.active_deployment_id) return;
@@ -106,6 +109,13 @@ function evaluateFailover(projectId) {
   if (active.health !== 'down') {
     noStandbyAlerted.delete(projectId);
     return;
+  }
+  // "Only allow Cloudflare" is on: maybe only Switchboard is locked out (its IP changed). Let it in and look again.
+  const srv = getServer(active.server_id);
+  if (guardOn(srv) && Date.now() - (recheckedAt.get(active.id) || 0) > 10 * 60000) {
+    recheckedAt.set(active.id, Date.now());
+    const synced = await syncWebGuard(srv).then(() => true, () => false);
+    if (synced && (await checkAndRecord(project, active)).ok) return;
   }
   if (hasActiveJob(projectId)) return; // a switch/sync is already running
   const cooldownMs = Math.max(0, Number(project.failover_cooldown) || 0) * 60000;
@@ -546,6 +556,8 @@ export function startMonitor() {
   loop('ci', () => 60, pollAllCi, 20000); // GitHub Actions results + pull request previews
   loop('held', () => 30, runDueHeld, 30000); // deploys that wait for their time (e.g. the live server at night)
   loop('traffic', () => 60, collectAllTraffic, 25000);
+  loop('shields', () => 60, sweepShields, 35000); // blocked IPs / Under Attack mode whose time is over
+  loop('web-guard', () => 60, syncWebGuards, 10000); // firewall "Only allow Cloudflare": let Switchboard's current IP and new servers in
   loop('shared-db', () => 60, sweepSharedDbs, 40000); // DB allow-list covers every app server; apps really use the shared DB
   loop('billing', () => 3600, () => checkBilling(), 50000); // server payment reminders (each sent once per due date)
   loop('backup-store', () => 600, () => cleanupLocal(), 45000); // S3: retry failed uploads, remove local copies that are in S3 // nginx access logs → Traffic tab + unusual-activity alerts

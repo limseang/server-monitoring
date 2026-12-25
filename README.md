@@ -61,7 +61,7 @@ Open **http://YOUR-MACHINE-IP:8080**, enter the setup code from the logs, and ch
 
 ### 3. Connect Cloudflare
 **Settings → Cloudflare** → paste an API token → **Test**.
-Create the token in Cloudflare → *My Profile → API Tokens → Create Token → "Edit zone DNS"* template (permissions `Zone · DNS · Edit` and `Zone · Zone · Read`). To set the SSL mode from Switchboard, also add `Zone · Zone Settings · Edit`; to install Cloudflare Origin Certificates, `Zone · SSL and Certificates · Edit`.
+Create the token in Cloudflare → *My Profile → API Tokens → Create Token → "Edit zone DNS"* template (permissions `Zone · DNS · Edit` and `Zone · Zone · Read`). To set the SSL mode from Switchboard, also add `Zone · Zone Settings · Edit`; to install Cloudflare Origin Certificates, `Zone · SSL and Certificates · Edit`; to block IPs, `Zone · Firewall Services · Edit`.
 
 ### 4. Add your servers
 **Servers → + Add server**: a name, the server's **public IP**, the SSH user and its private key → **Test connection**.
@@ -176,6 +176,17 @@ Every backup is uploaded right after it's made; the local copy is removed about 
 <summary><b>Traffic, logs and unusual-activity alerts</b></summary>
 
 Switchboard reads what's new in each server's nginx access logs every minute (standard "combined" log format). The **Traffic** tab shows requests/min by status, error rate, visitors, top pages, IPs and bots. Alerts fire on: traffic spike (5× usual), traffic drop on a live server, ≥5 % server errors, one IP making ≥40 % of requests, ≥50 failed SSH logins in 5 minutes — limits in **Settings → Monitoring**. The **Logs** tab is a live viewer with a filter (admins and developers only).
+
+**When one IP floods you** (server → **Traffic → Protection**):
+
+1. **Real visitor IPs → Turn on.** Behind Cloudflare, nginx logs Cloudflare's addresses (162.158.x.x, 172.64.x.x…) instead of your visitors'. Never block those: that cuts off real visitors. This adds one nginx file that uses `CF-Connecting-IP`, trusted from Cloudflare only; it is undone if `nginx -t` fails.
+2. **Block** next to an IP (or type one): a Cloudflare rule in the zones linked to that server's projects, removed again when the time is over. Cloudflare, private addresses, your own servers and your "never block" list can't be blocked.
+3. **Automatic blocking** (Settings → Monitoring, off by default): an IP over the limit (3000 requests in 5 minutes) is blocked for an hour and you get a message.
+4. **Under Attack mode**: for a flood from many IPs. Every visitor gets a browser check for an hour. Mobile apps, APIs and webhooks can't pass it, so it is the last resort.
+
+5. **Only allow Cloudflare**: without it, someone who knows the server's own IP goes around Cloudflare and every block. The server's firewall (iptables, also for Docker's published ports) then takes ports 80/443 only from Cloudflare, private networks, your servers and Switchboard. SSH and other ports are not touched. It is refused while a site is not on the orange cloud, tested by opening the sites afterwards, and undone when one stops answering. Switchboard updates the list every minute, so its own IP may change. By hand on the server: `sudo sh /etc/switchboard/webguard/off.sh`.
+
+A very large flood straight at the server's IP can fill its connection before the firewall sees it: only your hosting provider can stop that.
 </details>
 
 <details>

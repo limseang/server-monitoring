@@ -1,0 +1,159 @@
+// Unit tests for flood protection (whose IP it is, blocking in Cloudflare, Under Attack mode, the alert):  npm test
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-ddos-test-'));
+
+// Fake Cloudflare: IP access rules + the security level of a zone.
+const cf = { rules: new Map(), level: 'medium', deny: false, seq: 0 };
+const srv = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const send = (code, o) => (res.writeHead(code), res.end(JSON.stringify(o)));
+    const ok = (result) => send(200, { success: true, result });
+    const fail = (code, message) => send(403, { success: false, errors: [{ code, message }] });
+    if (cf.deny) return fail(10000, 'Authentication error');
+    if (req.url.endsWith('/settings/security_level')) {
+      if (req.method === 'PATCH') cf.level = JSON.parse(body).value;
+      return ok({ value: cf.level });
+    }
+    if (req.method === 'POST') {
+      const id = `r${++cf.seq}`;
+      cf.rules.set(id, JSON.parse(body));
+      return ok({ id });
+    }
+    const id = req.url.split('/').pop();
+    return cf.rules.delete(id) ? ok({ id }) : fail(10001, 'firewallaccessrules.api.not_found');
+  });
+});
+await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+process.env.CF_API_BASE = `http://127.0.0.1:${srv.address().port}`;
+after(() => srv.close());
+
+const { all, get, insert, run, update, now } = await import('../src/db.js');
+const { setSetting } = await import('../src/settings.js');
+const { getServer } = await import('../src/models.js');
+const g = await import('../src/ops/ddosguard.js');
+const { checkUnusual } = await import('../src/ops/traffic.js');
+
+setSetting('cf_token', 'x');
+let n = 0;
+/** A server that is live for a project in zone z1. */
+function liveServer(name) {
+  const ip = `198.51.100.${++n}`;
+  const id = insert('servers', { name, ip, created_at: now() });
+  const p = insert('projects', { name: `App ${n}`, slug: `app-${n}`, dns_records: JSON.stringify([{ zone_id: 'z1', zone_name: 'shop.test', id: 'r', name: 'shop.test', type: 'A' }]), created_at: now() });
+  const d = insert('deployments', { project_id: p, server_id: id, created_at: now() });
+  update('projects', p, { active_deployment_id: d });
+  return getServer(id);
+}
+const traffic = (s, ips) => {
+  const req = Object.values(ips).reduce((a, b) => a + b, 0);
+  run('INSERT INTO traffic (server_id, minute, req, s2, s3, s4, s5, bytes, rt_sum, rt_n, ssh_fail, top) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?)', s.id, now().slice(0, 16), req, req, JSON.stringify({ i: ips }));
+};
+const lastEvent = (s) => get('SELECT * FROM events WHERE server_id = ? ORDER BY id DESC LIMIT 1', s.id);
+const settle = () => new Promise((r) => setTimeout(r, 100));
+
+test('ipKind: Cloudflare, own, allow-list, visitor', () => {
+  liveServer('kinds');
+  setSetting('ddos_allow_ips', '203.0.113.0/24');
+  assert.equal(g.ipKind('162.159.102.29'), 'cloudflare');
+  assert.equal(g.ipKind('2606:4700::1'), 'cloudflare');
+  assert.equal(g.ipKind('10.1.2.3'), 'own');
+  assert.equal(g.ipKind('198.51.100.1'), 'own');
+  assert.equal(g.ipKind('203.0.113.9'), 'allowed');
+  assert.equal(g.ipKind('8.8.8.8'), null);
+  setSetting('ddos_allow_ips', '');
+  for (const bad of ['1.2.3', '1.2.3.4/99', '1.2.3.4/0', 'x; rm -rf /']) assert.throws(() => g.parseIpList(bad), /not an IP/);
+});
+
+test('the reported alert: 162.159.102.29 is Cloudflare — never advised or allowed to block', async () => {
+  const s = liveServer('Backup 2');
+  setSetting('ddos_auto_block', 1);
+  setSetting('ddos_auto_requests', 300);
+  traffic(s, { '162.159.102.29': 412 });
+  assert.deepEqual(checkUnusual(s).map((f) => f.kind), ['cf-ips']);
+  await settle();
+  setSetting('ddos_auto_block', 0);
+  assert.equal(cf.rules.size, 0);
+  assert.match(lastEvent(s).message, /Don't block those addresses/);
+  await assert.rejects(g.blockIp(s, '162.159.102.29'), /is Cloudflare itself/);
+});
+
+test('a real visitor: alert only while automatic blocking is off, blocked when on', async () => {
+  const s = liveServer('flooded');
+  traffic(s, { '8.8.8.8': 5000, '9.9.9.9': 10 });
+  assert.deepEqual(checkUnusual(s).map((f) => f.kind), ['ip:8.8.8.8']);
+  await settle();
+  assert.equal(cf.rules.size, 0);
+
+  setSetting('ddos_auto_block', 1);
+  setSetting('ddos_auto_requests', 3000);
+  checkUnusual(s);
+  checkUnusual(s);
+  await settle();
+  setSetting('ddos_auto_block', 0);
+  assert.deepEqual([...cf.rules.values()].map((r) => [r.mode, r.configuration.value]), [['block', '8.8.8.8']]);
+  assert.match(lastEvent(s).message, /blocked automatically/);
+});
+
+test('blocking twice makes one rule; the sweep removes it when its time is over', async () => {
+  const s = getServer(get("SELECT id FROM servers WHERE name = 'flooded'").id);
+  assert.equal((await g.blockIp(s, '8.8.8.8')).added, 0);
+  assert.equal(cf.rules.size, 1);
+  await g.sweepShields();
+  assert.equal(cf.rules.size, 1, 'not over yet');
+  run('UPDATE shields SET expires_at = ?', new Date(Date.now() - 1000).toISOString());
+
+  cf.deny = true; // Cloudflare refuses: keep it listed, tell once, try again
+  await g.sweepShields();
+  await g.sweepShields();
+  assert.equal(g.listShields().length, 1);
+  assert.equal(all("SELECT id FROM events WHERE message LIKE 'Could not undo%'").length, 1);
+  cf.deny = false;
+  await g.sweepShields();
+  assert.equal(cf.rules.size, 0);
+  assert.equal(g.listShields().length, 0);
+});
+
+test('a rule already deleted in Cloudflare can still be removed here', async () => {
+  const s = liveServer('gone');
+  await g.blockIp(s, '2001:db8::5', { minutes: 0 });
+  assert.equal([...cf.rules.values()][0].configuration.target, 'ip6');
+  assert.equal(g.listShields()[0].expires_at, null);
+  cf.rules.clear();
+  await g.removeShield(g.listShields()[0].id);
+  assert.equal(g.listShields().length, 0);
+});
+
+test('missing token permission is explained', async () => {
+  cf.deny = true;
+  await assert.rejects(g.blockIp(liveServer('noperm'), '8.8.4.4'), /Firewall Services · Edit/);
+  cf.deny = false;
+  assert.equal(g.listShields().length, 0);
+});
+
+test('Under Attack mode puts the old level back, but not over a change made in Cloudflare', async () => {
+  const s = liveServer('attacked');
+  cf.level = 'high';
+  await g.attackMode(s, 'z1');
+  assert.equal(cf.level, 'under_attack');
+  await assert.rejects(g.attackMode(s, 'z1'), /already on/);
+  await assert.rejects(g.attackMode(s, 'other'), /does not belong/);
+  await g.removeShield(g.listShields()[0].id);
+  assert.equal(cf.level, 'high');
+
+  await g.attackMode(s, 'z1');
+  cf.level = 'low';
+  await g.removeShield(g.listShields()[0].id);
+  assert.equal(cf.level, 'low');
+});
+
+test('cloudflareOnlyRules finds allow-lists that would lock visitors out', () => {
+  assert.deepEqual(g.cloudflareOnlyRules('@@found nginx\n    allow 173.245.48.0/20;\n  allow 10.0.0.0/8;\n 162.158.0.0/15 1;'), ['allow 173.245.48.0/20;', '162.158.0.0/15 1;']);
+});
