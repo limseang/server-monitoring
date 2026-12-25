@@ -166,6 +166,7 @@ export const WebGuardDialog = {
         <div v-for="t in plan.stop" :key="t" class="alert alert-error"><span class="alert-icon">✖</span><span>{{ t }}</span></div>
         <div v-for="t in plan.warn" :key="t" class="alert alert-warn"><span class="alert-icon">⚠</span><span>{{ t }}</span></div>
         <div v-if="plan.proxied.length" class="small">✔ Through Cloudflare: <span class="mono">{{ plan.proxied.join(', ') }}</span></div>
+        <div v-if="plan.db.length" class="small">✔ Database, not a website (keep the grey cloud): <span class="mono">{{ plan.db.join(', ') }}</span></div>
         <div v-if="!plan.stop.length" class="hint">Switchboard opens the sites before and after. If one stops answering, the change is undone. The server also undoes it by itself after 3 minutes if Switchboard loses contact.</div>
         <label v-if="!plan.stop.length && plan.warn.length" class="check"><input type="checkbox" v-model="seen"><span class="check-text">I checked the warnings above</span></label>
       </template>
