@@ -56,7 +56,7 @@ export function serverIps() {
 }
 
 /** The IP this server sees Switchboard coming from (SSH_CLIENT of our own connection). */
-async function switchboardIp(conn) {
+export async function switchboardIp(conn) {
   const r = await exec(conn, 'echo "${SSH_CLIENT%% *}"', { timeout: 15000 }).catch(() => null);
   const ip = r?.stdout.trim();
   return ip && net.isIP(ip) ? ip : null;

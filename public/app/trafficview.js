@@ -1,6 +1,7 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from '/vendor/vue.js';
 import { store, http, toast, openDialog, bytes, fmtDate } from './lib.js';
 import { useLive, LivePill, LiveNum } from './live.js';
+import { ProtectionCard } from './ddosguard.js';
 
 /* ------------------------------------------------------------------ stacked bar chart */
 const CLASSES = [
@@ -80,10 +81,12 @@ export const TrafficChart = {
 /* ------------------------------------------------------------------ Traffic tab */
 export const TrafficTab = {
   props: { server: Object },
-  components: { TrafficChart, LivePill, LiveNum },
+  components: { TrafficChart, LivePill, LiveNum, ProtectionCard },
   setup(props) {
     const minutes = ref(60);
     const t = ref(null);
+    const guard = ref(null); // the Protection card
+    const KINDS = { cloudflare: 'Cloudflare', own: 'yours', allowed: 'never blocked' };
     const showTable = ref(false);
     let loading = false;
     async function load() {
@@ -124,7 +127,7 @@ export const TrafficTab = {
     }
     const switchAway = (p) => (location.hash = `#/projects/${p.id}`);
     const fmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : n.toLocaleString());
-    return { live, liveErr, every, collecting, collectNow, minutes, t, showTable, errPct, notFound, RANGES, switchAway, fmt, bytes, fmtDate, load };
+    return { guard, KINDS, live, liveErr, every, collecting, collectNow, minutes, t, showTable, errPct, notFound, RANGES, switchAway, fmt, bytes, fmtDate, load };
   },
   template: `
   <div v-if="!t" class="muted">Loading…</div>
@@ -162,17 +165,19 @@ export const TrafficTab = {
         <div class="toplist"><div v-for="[k, n] in t.top_paths" :key="k" class="toprow"><span class="mono ellipsis" :title="k">{{ k }}</span><b>{{ fmt(n) }}</b><i :style="{ width: (n / t.top_paths[0][1] * 100) + '%' }"></i></div>
           <div v-if="!t.top_paths.length" class="empty">No requests yet</div></div></div>
       <div class="card"><div class="card-head"><h3>Top IP addresses</h3></div>
-        <div class="toplist"><div v-for="[k, n] in t.top_ips" :key="k" class="toprow"><span class="mono">{{ k }}</span><b>{{ fmt(n) }} <span class="muted tiny">{{ t.total.req ? Math.round(n / t.total.req * 100) : 0 }}%</span></b><i :style="{ width: (n / t.top_ips[0][1] * 100) + '%' }"></i></div>
+        <div class="toplist"><div v-for="[k, n] in t.top_ips" :key="k" class="toprow"><span class="mono">{{ k }} <span v-if="t.ip_kinds[k]" class="badge badge-gray">{{ KINDS[t.ip_kinds[k]] }}</span></span><b>{{ fmt(n) }} <span class="muted tiny">{{ t.total.req ? Math.round(n / t.total.req * 100) : 0 }}%</span> <button v-if="!t.ip_kinds[k]" class="admin-only link-btn tiny" @click="guard?.block(k)">Block</button></b><i :style="{ width: (n / t.top_ips[0][1] * 100) + '%' }"></i></div>
           <div v-if="!t.top_ips.length" class="empty">—</div></div></div>
       <div class="card"><div class="card-head"><h3>Status codes &amp; clients</h3></div>
         <div class="toplist"><div v-for="[k, n] in t.statuses.slice(0, 8)" :key="k" class="toprow"><span><span class="badge" :class="k[0] === '5' ? 'badge-red' : k[0] === '4' ? 'badge-amber' : k[0] === '3' ? 'badge-blue' : 'badge-green'">{{ k }}</span></span><b>{{ fmt(n) }}</b></div>
           <div v-for="[k, n] in t.top_uas.slice(0, 5)" :key="'u' + k" class="toprow"><span class="small ellipsis muted" :title="k">{{ k }}</span><b>{{ fmt(n) }}</b></div></div></div>
     </div>
 
+    <protection-card ref="guard" :server="server" />
+
     <div class="card">
       <div class="card-head"><div><h3>Unusual activity</h3><div class="hint">Alerts are also sent to Telegram / your webhook. Limits: Settings → Monitoring.</div></div></div>
       <div v-if="!t.events.length" class="empty">Nothing unusual 👍</div>
-      <div v-else class="toplist"><div v-for="e in t.events" :key="e.id" class="toprow"><span class="small"><span class="badge" :class="e.level === 'error' ? 'badge-red' : 'badge-amber'">{{ e.level === 'error' ? 'alert' : 'warning' }}</span> {{ e.message.replace(/^Unusual on [^:]+: /, '') }}</span><span class="tiny muted nowrap"><ago :at="e.at" /></span></div></div>
+      <div v-else class="toplist"><div v-for="e in t.events" :key="e.id" class="toprow"><span class="small"><span class="badge" :class="e.level === 'error' ? 'badge-red' : e.level === 'info' ? 'badge-blue' : 'badge-amber'">{{ e.level === 'error' ? 'alert' : e.level === 'info' ? 'note' : 'warning' }}</span> {{ e.message.replace(/^Unusual on [^:]+: /, '') }}</span><span class="tiny muted nowrap"><ago :at="e.at" /></span></div></div>
     </div>
   </div>`,
 };

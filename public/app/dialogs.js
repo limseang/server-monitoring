@@ -12,6 +12,7 @@ import { PowerDialog, PasswordDialog, PortDialog, DomainDialog } from './serverc
 import { RemoveDeploymentDialog, DeleteProjectDialog, ResetServerDialog, ReinstallDialog } from './wipedialogs.js';
 import { CleanupDialog } from './cleanupdialog.js';
 import { SshGuardDialog } from './sshguard.js';
+import { WebGuardDialog } from './ddosguard.js';
 import { CopyProjectDialog } from './copydialog.js';
 import { DbCompareDialog } from './dbcompare.js';
 import { LinkGithubDialog, CloneGuideDialog, ProjectGuideDialog } from './gitlink.js';
@@ -964,6 +965,7 @@ export const DIALOGS = {
   'server-reinstall': ReinstallDialog,
   'server-cleanup': CleanupDialog,
   'ssh-guard': SshGuardDialog,
+  'web-guard': WebGuardDialog,
   'remove-deployment': RemoveDeploymentDialog,
   'delete-project': DeleteProjectDialog,
   'lb-setup': LbSetupDialog,

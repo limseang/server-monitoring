@@ -16,7 +16,8 @@ const records = [
 ].map((r) => ({ id: hid(`rec:${r.name}`), zone_id: zone.id, zone_name: zone.name, ...r }));
 let purges = 0;
 // Zone settings (SSL mode, Always Use HTTPS) per zone id.
-const SETTINGS0 = { ssl: 'flexible', always_use_https: 'off' };
+const SETTINGS0 = { ssl: 'flexible', always_use_https: 'off', security_level: 'medium' };
+const accessRules = []; // IP Access Rules (Security → WAF → Tools)
 const settings = {};
 const zoneSettings = (id) => (settings[id] ||= { ...SETTINGS0 });
 // Load Balancing add-on (account-level monitors/pools, zone-level load balancers).
@@ -105,7 +106,7 @@ const fail = (res, status, code, message) => send(res, status, { success: false,
 http
   .createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
-    if (url.pathname === '/__state') return send(res, 200, { records, purges, telegram, lb, settings, origin_certs: originCerts });
+    if (url.pathname === '/__state') return send(res, 200, { records, purges, telegram, lb, settings, access_rules: accessRules, origin_certs: originCerts });
     if (url.pathname === '/__fail_next_lb') {
       failNextLb = url.searchParams.get('message') || 'Authentication error';
       return send(res, 200, { ok: true });
@@ -120,6 +121,7 @@ http
       for (const r of records) r.proxied = r.name !== 'mail.shop.test';
       for (const k of Object.keys(settings)) delete settings[k];
       originCerts.length = 0;
+      accessRules.length = 0;
       purges = 0;
       telegram.length = 0;
       return send(res, 200, { ok: true });
@@ -197,17 +199,29 @@ http
         console.log(`ORIGIN CERT for ${b.hostnames.join(', ')}`);
         return ok(res, item);
       }
-      if ((m = p.match(/^\/zones\/([^/]+)\/settings\/(ssl|always_use_https)$/))) {
+      if ((m = p.match(/^\/zones\/([^/]+)\/settings\/(ssl|always_use_https|security_level)$/))) {
         if (![zone, zone2].some((x) => x.id === m[1])) return fail(res, 404, 7003, 'Zone not found');
         const zs = zoneSettings(m[1]);
         if (req.method === 'PATCH') {
           const v = json().value;
-          const allowed = m[2] === 'ssl' ? ['off', 'flexible', 'full', 'strict'] : ['on', 'off'];
+          const allowed = { ssl: ['off', 'flexible', 'full', 'strict'], security_level: ['essentially_off', 'low', 'medium', 'high', 'under_attack'] }[m[2]] || ['on', 'off'];
           if (!allowed.includes(v)) return fail(res, 400, 1007, `Invalid value for zone setting ${m[2]}`);
           zs[m[2]] = v;
           console.log(`ZONE ${m[1].slice(0, 6)} ${m[2]} = ${v}`);
         }
         return ok(res, { id: m[2], value: zs[m[2]], editable: true, modified_on: new Date().toISOString() });
+      }
+      if ((m = p.match(/^\/zones\/([^/]+)\/firewall\/access_rules\/rules(?:\/([^/]+))?$/))) {
+        if (!m[2] && req.method === 'POST') {
+          const b = json();
+          if (accessRules.some((r) => r.zone_id === m[1] && r.configuration.value === b.configuration?.value)) return fail(res, 400, 10009, 'firewallaccessrules.api.duplicate_of_existing');
+          const item = { id: hid(`rule:${Date.now()}:${accessRules.length}:${m[1]}`), zone_id: m[1], ...b };
+          accessRules.push(item);
+          return ok(res, item);
+        }
+        const i = accessRules.findIndex((r) => r.id === m[2] && r.zone_id === m[1]);
+        if (i < 0) return fail(res, 404, 10001, 'firewallaccessrules.api.not_found');
+        if (req.method === 'DELETE') return ok(res, { id: accessRules.splice(i, 1)[0].id });
       }
       if ((m = p.match(/^\/zones\/([^/]+)$/)) && req.method === 'GET') {
         const z = [zone, zone2].find((x) => x.id === m[1]);

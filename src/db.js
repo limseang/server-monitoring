@@ -464,6 +464,28 @@ const MIGRATIONS = [
     WHERE project_id IN (SELECT id FROM projects WHERE db_server_id IS NOT NULL AND shared_db IS NOT NULL)
       AND created_at <= (SELECT json_extract(p.shared_db, '$.moved_at') FROM projects p WHERE p.id = deployments.project_id);
   `,
+  // v25: flood protection — when nginx was told to log real visitor IPs, and what is blocked in Cloudflare now
+  //      (kind 'ip': target = the IP, zones = [{zone_id, name, rule_id}]; kind 'attack': target = zone id, zones = [{zone_id, name, prev}])
+  `
+  ALTER TABLE servers ADD COLUMN real_ip TEXT;
+  CREATE TABLE shields (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    server_id INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+    zones TEXT NOT NULL,
+    reason TEXT,
+    user TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    UNIQUE (kind, target)
+  );
+  `,
+  // v26: "Only allow Cloudflare" — the firewall on the server's web ports ({at}), or null
+  `
+  ALTER TABLE servers ADD COLUMN web_guard TEXT;
+  `,
 ];
 
 const current = db.prepare('PRAGMA user_version').get().user_version;

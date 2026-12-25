@@ -178,6 +178,8 @@ export const JOB_TYPES = {
   'preview-down': 'Remove preview',
   'project-copy': 'Copy project',
   'server-cleanup': 'Clean up',
+  'real-ip': 'Real visitor IPs',
+  'web-guard': 'Cloudflare only',
 };
 
 /* ------------------------------------------------------------------ router (hash based) */

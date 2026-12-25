@@ -43,6 +43,10 @@ export const DEFAULTS = {
   traffic_5xx_pct: 5, // alert when this % of requests (≥20 in 5 min) are server errors
   traffic_ip_pct: 40, // alert when one IP makes this % of requests (≥300 in 5 min)
   traffic_ssh_fails: 50, // alert on this many failed SSH logins in 5 min
+  ddos_auto_block: 0, // 1 = block a flooding IP in Cloudflare without asking
+  ddos_auto_requests: 3000, // …when it makes this many requests in 5 min (phones on one mobile network can share an IP)
+  ddos_block_minutes: 60, // …for this long
+  ddos_allow_ips: '', // never blocked: your office, payment provider callbacks…
 };
 
 export function getSetting(key) {

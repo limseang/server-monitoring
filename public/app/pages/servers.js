@@ -228,6 +228,11 @@ export const ServerPage = {
         history.replaceState(null, '', `#/servers/${v.id}`);
         tab.value = 'tools';
       }
+      // From a "one IP makes most requests" alert: #/servers/<id>?traffic=1 opens the Traffic tab.
+      if (v && /[?&]traffic=1/.test(location.hash)) {
+        history.replaceState(null, '', `#/servers/${v.id}`);
+        tab.value = 'traffic';
+      }
       // From a "failed SSH logins" alert: #/servers/<id>?protect-ssh=1
       if (v && store.user?.role === 'admin' && /[?&]protect-ssh=1/.test(location.hash)) {
         history.replaceState(null, '', `#/servers/${v.id}`);

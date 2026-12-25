@@ -7,6 +7,7 @@ import { connect, exec, shq } from '../ssh.js';
 import { asRoot, dockerBin } from './remote.js';
 import { isoAgo } from '../util.js';
 import { lbLogPath } from '../lb/nginx.js';
+import { autoBlock, ipKind } from './ddosguard.js';
 
 /**
  * Traffic: every minute Switchboard reads what is NEW in each server's nginx access logs (it
@@ -339,6 +340,18 @@ function liveFor(serverId) {
   return all('SELECT p.id, p.name FROM projects p JOIN deployments d ON d.id = p.active_deployment_id WHERE d.server_id = ?', serverId);
 }
 
+/** Requests per IP → the visitors (busiest first) and how many requests came from Cloudflare's own addresses. */
+export function splitIps(ips) {
+  const visitors = [];
+  let cloudflare = 0;
+  for (const [ip, n] of Object.entries(ips).sort((a, b) => b[1] - a[1])) {
+    const kind = ipKind(ip);
+    if (kind === 'cloudflare') cloudflare += n;
+    else if (!kind) visitors.push([ip, n]);
+  }
+  return { visitors, cloudflare };
+}
+
 export function checkUnusual(server) {
   if (!server) return [];
   const rows = all('SELECT * FROM traffic WHERE server_id = ? AND minute >= ? ORDER BY minute', server.id, isoAgo(70 * 60000).slice(0, 16));
@@ -366,10 +379,16 @@ export function checkUnusual(server) {
   }
   const ips = {};
   for (const r of recent) for (const [ip, n] of Object.entries(parseJSON(r.top, {})?.i || {})) bump(ips, ip, n);
-  const [topIp, topCount] = Object.entries(ips).sort((a, b) => b[1] - a[1])[0] || [];
+  const { visitors, cloudflare } = splitIps(ips);
+  const [topIp, topCount] = visitors[0] || [];
   const ipPct = Number(getSetting('traffic_ip_pct')) || 40;
   if (topIp && topCount >= 300 && req5 && (topCount / req5) * 100 >= ipPct) {
-    findings.push({ kind: `ip:${topIp}`, level: 'warn', text: `one IP (${topIp}) made ${topCount} requests in 5 minutes — ${Math.round((topCount / req5) * 100)}% of all traffic. Block it in Cloudflare (Security → WAF) if it's not you` });
+    findings.push({ kind: `ip:${topIp}`, level: 'warn', text: `one IP (${topIp}) made ${topCount} requests in 5 minutes — ${Math.round((topCount / req5) * 100)}% of all traffic. Click to block it if it's not you` });
+  }
+  // nginx logs Cloudflare's address instead of the visitor's: nobody to block, but a real attacker would be hidden.
+  const settling = server.real_ip && Date.now() - Date.parse(server.real_ip) < 10 * 60000;
+  if (cloudflare >= 300 && cloudflare / req5 >= 0.5 && !settling) {
+    findings.push({ kind: 'cf-ips', level: 'info', cooldown: 24 * 3600e3, text: `the nginx log shows Cloudflare's addresses instead of your visitors', so an attacker can't be seen or blocked. Don't block those addresses. ${server.real_ip ? 'Real visitor IPs is on, but a site on this server does not use it' : 'Click to turn on Real visitor IPs'}` });
   }
   const ssh = sum(recent, 'ssh_fail');
   const sshMax = Number(getSetting('traffic_ssh_fails')) || 50;
@@ -380,12 +399,24 @@ export function checkUnusual(server) {
     else findings.push({ kind: 'ssh', level: 'warn', text: `${ssh} failed SSH logins in 5 minutes — someone is guessing passwords. Click to protect SSH (fail2ban, password login off)` });
   }
 
+  if (Number(getSetting('ddos_auto_block'))) {
+    const limit = Number(getSetting('ddos_auto_requests')) || 3000;
+    for (const [ip, n] of visitors.filter((v) => v[1] >= limit).slice(0, 10)) {
+      const i = findings.findIndex((f) => f.kind === `ip:${ip}`);
+      if (i >= 0) findings.splice(i, 1); // autoBlock sends its own alert
+      const key = `${server.id}:auto:${ip}`;
+      if (Date.now() - (cooldown.get(key) || 0) < COOLDOWN_MS) continue;
+      cooldown.set(key, Date.now());
+      autoBlock(server, ip, n);
+    }
+  }
+
   for (const f of findings) {
     const key = `${server.id}:${f.kind}`;
     if (Date.now() - (cooldown.get(key) || 0) < (f.cooldown || COOLDOWN_MS)) continue;
     cooldown.set(key, Date.now());
-    const tail = live.length && f.kind !== 'ssh' ? ` ${server.name} is LIVE for ${live.map((p) => p.name).join(', ')} — switch to a standby if it gets worse.` : '';
-    const link = f.kind === 'ssh' ? `#/servers/${server.id}?protect-ssh=1` : live.length ? `#/projects/${live[0].id}` : `#/servers/${server.id}`;
+    const tail = live.length && f.kind !== 'ssh' && f.level !== 'info' ? ` ${server.name} is LIVE for ${live.map((p) => p.name).join(', ')} — switch to a standby if it gets worse.` : '';
+    const link = f.kind === 'ssh' ? `#/servers/${server.id}?protect-ssh=1` : /^(ip:|cf-ips|spike)/.test(f.kind) ? `#/servers/${server.id}?traffic=1` : live.length ? `#/projects/${live[0].id}` : `#/servers/${server.id}`;
     alert(f.level, `Unusual on ${server.name}: ${f.text}.${tail}`, { serverId: server.id, link });
   }
   if (findings.length) bus.emit('state', {});

@@ -12,6 +12,8 @@ import './ops/serverctl.js';
 import './ops/backupstore.js';
 import './ops/dbaccess.js';
 import './ops/sshguard.js';
+import './ops/ddosguard.js';
+import './ops/webguard.js';
 import './ops/tools.js';
 import { api } from './api.js';
 import { startMonitor, stopMonitor } from './monitor.js';

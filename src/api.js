@@ -56,6 +56,8 @@ import { getBilling, billingPublic, allBilling, monthlyTotals, billingByServer, 
 import { dbAccessOf, dbAccessProblem, dbAccessIssues, dbDeps, zoneOf, DEFAULT_PORTS, PROXY_IMAGE } from './ops/dbaccess.js';
 import { reloadSchedules, collectMetrics, checkProjectNow, nextRuns, validateCron, nextCleanup } from './monitor.js';
 import { previewGuard, guardOptions, unbanIp } from './ops/sshguard.js';
+import { blockIp, attackMode, removeShield, listShields, zonesOf, ipKind, parseIpList } from './ops/ddosguard.js';
+import { previewWebGuard } from './ops/webguard.js';
 import { toolCatalog, toolsOf, checkTools, installPlan, projectNeeds, missingFor, toolName, templateNeeds, lacking } from './ops/tools.js';
 import { previewCleanup, cleanupOptions, cleanupLabel, getSchedule, setSchedule } from './ops/cleanup.js';
 import { slugify, lastLines, stripAnsi, isPrivateAddress } from './util.js';
@@ -1197,6 +1199,81 @@ api.post('/servers/:id/ssh-guard/preview', async (req, res) => {
   }
 });
 
+/* ---------- flood protection: real visitor IPs, block an IP in Cloudflare, Under Attack mode ---------- */
+api.get('/servers/:id/protection', (req, res) => {
+  const s = mustServer(req.params.id);
+  const zones = zonesOf(s.id);
+  const here = listShields().filter((x) => x.server_id === s.id || x.zones.some((z) => zones.some((y) => y.zone_id === z.zone_id)));
+  res.json({
+    real_ip: s.real_ip || null,
+    web_guard: parseJSON(s.web_guard, null),
+    zones,
+    has_token: !!getSetting('cf_token'),
+    blocked: here.filter((x) => x.kind === 'ip'),
+    attack: here.filter((x) => x.kind === 'attack'),
+    auto: { on: !!Number(getSetting('ddos_auto_block')), requests: Number(getSetting('ddos_auto_requests')), minutes: Number(getSetting('ddos_block_minutes')) },
+  });
+});
+
+api.post('/servers/:id/protection/real-ip', (req, res) => {
+  const s = mustServer(req.params.id);
+  const remove = bool(req.body?.remove);
+  if (all("SELECT params FROM jobs WHERE type = 'real-ip' AND status IN ('queued', 'running')").some((r) => parseJSON(r.params, {}).server === s.id)) throw bad('This is already running on this server');
+  const what = `${remove ? 'Turn off' : 'Turn on'} real visitor IPs`;
+  const job = enqueue({ type: 'real-ip', title: `${what} on ${s.name}`, serverId: s.id, params: { server: s.id, remove }, user: who(req) });
+  audit(req, 'info', `${s.name}: ${what}`, { serverId: s.id, jobId: job.id });
+  res.json({ job });
+});
+
+api.post('/servers/:id/protection/web-guard/preview', async (req, res) => {
+  const s = mustServer(req.params.id);
+  try {
+    res.json({ ok: true, plan: await previewWebGuard(s) });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
+});
+
+api.post('/servers/:id/protection/web-guard', (req, res) => {
+  const s = mustServer(req.params.id);
+  const remove = bool(req.body?.remove);
+  if (all("SELECT params FROM jobs WHERE type = 'web-guard' AND status IN ('queued', 'running')").some((r) => parseJSON(r.params, {}).server === s.id)) throw bad('This is already running on this server');
+  const what = remove ? 'Open web ports for everyone' : 'Only allow Cloudflare';
+  const job = enqueue({ type: 'web-guard', title: `${what} on ${s.name}`, serverId: s.id, params: { server: s.id, remove }, user: who(req) });
+  audit(req, 'warn', `${s.name}: ${what}`, { serverId: s.id, jobId: job.id });
+  res.json({ job });
+});
+
+api.post('/servers/:id/protection/block', async (req, res) => {
+  const s = mustServer(req.params.id);
+  const ip = str(req.body?.ip, 64);
+  if (ip === String(req.ip || '').replace(/^::ffff:/, '')) throw bad('That is your own IP address — you would block yourself');
+  try {
+    res.json(await blockIp(s, ip, { minutes: int(req.body?.minutes, 60, 0, 43200), user: who(req) }));
+  } catch (e) {
+    throw bad(e.message);
+  }
+});
+
+api.post('/servers/:id/protection/attack-mode', async (req, res) => {
+  const s = mustServer(req.params.id);
+  try {
+    await attackMode(s, str(req.body?.zone_id, 64), { minutes: int(req.body?.minutes, 60, 0, 43200), user: who(req) });
+  } catch (e) {
+    throw bad(e.message);
+  }
+  res.json({ ok: true });
+});
+
+api.delete('/shields/:id', async (req, res) => {
+  try {
+    await removeShield(toId(req.params.id), { user: who(req) });
+  } catch (e) {
+    throw bad(e.message);
+  }
+  res.json({ ok: true });
+});
+
 /* ---------- server tools (Node.js, PM2, Docker…): what is installed, and one-click install ---------- */
 api.get('/servers/:id/tools', async (req, res) => {
   const s = mustServer(req.params.id);
@@ -2096,6 +2173,9 @@ const NUMERIC = {
   traffic_5xx_pct: [1, 100],
   traffic_ip_pct: [10, 100],
   traffic_ssh_fails: [5, 100000],
+  ddos_auto_block: [0, 1],
+  ddos_auto_requests: [300, 10000000],
+  ddos_block_minutes: [30, 10080],
   check_interval: [15, 3600],
   check_timeout: [2, 60],
   metrics_interval: [60, 86400],
@@ -2136,6 +2216,12 @@ api.put('/settings', (req, res) => {
       const v = str(b[key], 64);
       if (v && !/^(-?\d+|@[A-Za-z0-9_]{4,})$/.test(v)) throw bad('Telegram chat id is a number like 123456789 or -1001234567890 (or @channelname)');
       setSetting(key, v);
+    } else if (key === 'ddos_allow_ips') {
+      try {
+        setSetting(key, parseIpList(str(b[key], 4000)).join(' '));
+      } catch (e) {
+        throw bad(`Never block: ${e.message}`);
+      }
     } else if (key === 's3_endpoint') {
       const v = str(b[key], 300).replace(/\/+$/, '');
       if (v && !/^https?:\/\/[^\s/]+(:\d+)?$/.test(v)) throw bad('S3 endpoint: the address only, e.g. https://storage.example.com');
@@ -2853,8 +2939,10 @@ api.post('/settings/github/test', async (req, res) => {
 api.get('/servers/:id/traffic', (req, res) => {
   const s = mustServer(req.params.id);
   const minutes = [60, 360, 1440, 10080].includes(Number(req.query.minutes)) ? Number(req.query.minutes) : 60;
+  const t = trafficSummary(s.id, minutes);
   res.json({
-    ...trafficSummary(s.id, minutes),
+    ...t,
+    ip_kinds: Object.fromEntries(t.top_ips.map(([ip]) => [ip, ipKind(ip)])),
     live_for: all('SELECT p.id, p.name FROM projects p JOIN deployments d ON d.id = p.active_deployment_id WHERE d.server_id = ?', s.id),
     events: all("SELECT * FROM events WHERE server_id = ? AND message LIKE 'Unusual on %' ORDER BY id DESC LIMIT 20", s.id),
   });
