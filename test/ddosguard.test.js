@@ -42,6 +42,7 @@ const g = await import('../src/ops/ddosguard.js');
 const { checkUnusual } = await import('../src/ops/traffic.js');
 
 setSetting('cf_token', 'x');
+setSetting('ddos_auto_suspicious', 0); // has its own tests
 let n = 0;
 /** A server that is live for a project in zone z1. */
 function liveServer(name) {

@@ -124,7 +124,7 @@ export const SettingsPage = {
     async function save() {
       saving.value = true;
       try {
-        s.value = await http.put('/settings', f);
+        await http.put('/settings', f);
         Object.assign(f, { cf_token: '', telegram_token: '', webhook_url: '', github_token: '', s3_access_key: '', s3_secret_key: '' });
         await load();
         toast('Settings saved', 'success');
@@ -369,7 +369,9 @@ export const SettingsPage = {
             <div class="field"><label>One IP makes more than (%)</label><input type="number" v-model.number="f.traffic_ip_pct"></div>
             <div class="field"><label>Failed SSH logins in 5 min</label><input type="number" v-model.number="f.traffic_ssh_fails"></div>
           </div>
-          <label class="check"><input type="checkbox" :checked="!!f.ddos_auto_block" @change="f.ddos_auto_block = $event.target.checked ? 1 : 0"><span class="check-text"><b>Block a flooding IP in Cloudflare automatically</b><span class="hint">Needs Real visitor IPs on (server → Traffic → Protection). Phones on one mobile network can share an IP, so keep the limit high. The API token needs Zone · Firewall Services · Edit.</span></span></label>
+          <label class="check"><input type="checkbox" :checked="!!f.ddos_auto_suspicious" @change="f.ddos_auto_suspicious = $event.target.checked ? 1 : 0"><span class="check-text"><b>Block suspicious IPs automatically and alert me</b><span class="hint">An IP that looks for secret files or weak spots, has 30+ failed logins in 5 minutes, tries out many pages that don't exist, says it is a scanner, or reaches the flood limit below. You get a Telegram / webhook message each time.</span></span></label>
+          <div v-if="f.ddos_auto_suspicious" class="grid grid-3"><div class="field"><label>Block suspicious IPs for (minutes)</label><input type="number" min="5" v-model.number="f.ddos_suspicious_minutes"></div></div>
+          <label class="check"><input type="checkbox" :checked="!!f.ddos_auto_block" @change="f.ddos_auto_block = $event.target.checked ? 1 : 0"><span class="check-text"><b>Use a different time for a flooding IP</b><span class="hint">On: an IP that reaches the flood limit is blocked for the time below, also when "Block suspicious IPs" is off. Needs Real visitor IPs on (server → Traffic → Protection). Phones on one mobile network can share an IP, so keep the limit high. The API token needs Zone · Firewall Services · Edit.</span></span></label>
           <div class="form-row-3">
             <div class="field"><label>Block at (requests in 5 min)</label><input type="number" min="300" v-model.number="f.ddos_auto_requests"></div>
             <div class="field"><label>Block for (minutes)</label><input type="number" min="30" v-model.number="f.ddos_block_minutes"></div>

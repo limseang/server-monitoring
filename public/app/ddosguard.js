@@ -83,7 +83,11 @@ export const ProtectionCard = {
         <button v-else class="admin-only btn btn-sm btn-primary" @click="webGuard">Check and turn on…</button>
       </div>
       <div class="row between wrap gap-8">
-        <span class="small"><b>Automatic blocking</b> <span class="badge" :class="p.auto.on ? 'badge-green' : 'badge-gray'">{{ p.auto.on ? 'on' : 'off' }}</span><br><span class="hint">{{ p.auto.on ? 'An IP with' : 'When on, an IP with' }} {{ p.auto.requests.toLocaleString() }}+ requests in 5 minutes is blocked for {{ p.auto.minutes }} minutes.</span></span>
+        <span class="small"><b>Block suspicious IPs</b> <span class="badge" :class="p.auto.suspicious ? 'badge-green' : 'badge-gray'">{{ p.auto.suspicious ? 'on' : 'off' }}</span><br><span class="hint">{{ p.auto.suspicious ? 'An IP that behaves like an attacker is' : 'When on, an IP that behaves like an attacker is' }} blocked for {{ p.auto.suspicious_minutes }} minutes and you get an alert.<template v-if="p.auto.suspicious && !p.real_ip"> Needs Real visitor IPs on to see who it is.</template></span></span>
+        <a class="admin-only btn btn-sm btn-ghost" href="#/settings">Settings → Monitoring</a>
+      </div>
+      <div class="row between wrap gap-8">
+        <span class="small"><b>Different time for floods</b> <span class="badge" :class="p.auto.on ? 'badge-green' : 'badge-gray'">{{ p.auto.on ? 'on' : 'off' }}</span><br><span class="hint">{{ p.auto.on ? 'An IP with' : 'When on, an IP with' }} {{ p.auto.requests.toLocaleString() }}+ requests in 5 minutes is blocked for {{ p.auto.minutes }} minutes.</span></span>
         <a class="admin-only btn btn-sm btn-ghost" href="#/settings">Settings → Monitoring</a>
       </div>
       <div v-if="!p.has_token || !p.zones.length" class="alert alert-info"><span class="alert-icon">ℹ</span><span>Blocking happens in Cloudflare: {{ !p.has_token ? 'connect Cloudflare in Settings first.' : 'link the DNS records of a project on this server first (project → Settings).' }}</span></div>

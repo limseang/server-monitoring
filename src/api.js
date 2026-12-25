@@ -1212,7 +1212,7 @@ api.get('/servers/:id/protection', (req, res) => {
     has_token: !!getSetting('cf_token'),
     blocked: here.filter((x) => x.kind === 'ip'),
     attack: here.filter((x) => x.kind === 'attack'),
-    auto: { on: !!Number(getSetting('ddos_auto_block')), requests: Number(getSetting('ddos_auto_requests')), minutes: Number(getSetting('ddos_block_minutes')) },
+    auto: { on: !!Number(getSetting('ddos_auto_block')), requests: Number(getSetting('ddos_auto_requests')), minutes: Number(getSetting('ddos_block_minutes')), suspicious: !!Number(getSetting('ddos_auto_suspicious')), suspicious_minutes: Number(getSetting('ddos_suspicious_minutes')) },
   });
 });
 
@@ -2209,6 +2209,8 @@ const NUMERIC = {
   ddos_auto_block: [0, 1],
   ddos_auto_requests: [300, 10000000],
   ddos_block_minutes: [30, 10080],
+  ddos_auto_suspicious: [0, 1],
+  ddos_suspicious_minutes: [5, 10080],
   check_interval: [15, 3600],
   check_timeout: [2, 60],
   metrics_interval: [60, 86400],

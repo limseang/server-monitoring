@@ -15,6 +15,7 @@ import { asRoot, dockerBin } from './remote.js';
 import { isoAgo } from '../util.js';
 import { parseLbEntry, DISCOVER } from './traffic.js';
 import { ipKind, listShields } from './ddosguard.js';
+import { SCANNER } from './suspicious.js';
 
 const PER_FILE = 1024 * 1024; // newest matching lines read per log file; the number of requests is always counted in full
 const RECENT = 100;
@@ -84,7 +85,6 @@ done; true`;
 const SECRET = /([?&;][^=&;]*(?:token|key|secret|passw|pwd|signature|sig|auth|code|session)[^=&;]*=)[^&;\s]+/gi;
 const hide = (s) => (s ? s.replace(SECRET, '$1•••') : s);
 
-const SCANNER = /criticalip|criminalip|censys|shodan|zgrab|masscan|nmap|nuclei|nikto|sqlmap|wpscan|gobuster|dirbuster|feroxbuster|ffuf|acunetix|nessus|netsparker|internet-?measurement|expanse|palo ?alto|leakix|binaryedge|onyphe|netcraft|l9explore|securitytrails|modat/i;
 const PROBE = /\/\.(?:env|git|aws|ssh|svn|htaccess|vscode|DS_Store)|wp-(?:login|admin|content|includes|config)|xmlrpc\.php|phpmyadmin|\/pma\b|phpunit|eval-stdin|\/cgi-bin|\/vendor\/|\/actuator|\/solr|\/boaform|\/HNAP1|\/owa\/|\/manager\/html|\/shell|\/etc\/passwd|\.\.\/|%2e%2e|union(?:\+|%20)+select|\.(?:sql|bak|old)(?:$|\?)|config\.(?:json|php|yml)|\/telescope|\/_ignition/i;
 const LOGIN = /login|signin|sign-in|\/auth\b|otp|password|register/i;
 
