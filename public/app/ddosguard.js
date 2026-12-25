@@ -64,7 +64,7 @@ export const ProtectionCard = {
         title: remove ? 'Turn off real visitor IPs?' : 'Turn on real visitor IPs?',
         message: remove
           ? 'nginx goes back to logging Cloudflare\'s addresses. Attackers can\'t be told apart any more.'
-          : `A small file is added to nginx on ${props.server.name}, so logs and apps get the visitor's address instead of Cloudflare's. nginx is tested first and reloaded without interrupting visitors; if the test fails nothing changes.`,
+          : `A small file is added to nginx on ${props.server.name}, so logs and apps get the visitor's address instead of Cloudflare's. If nginx has a list that checks for Cloudflare's addresses (geo), it is adjusted so it keeps working. nginx is tested first and reloaded without interrupting visitors; if the test fails nothing changes.`,
         confirmText: remove ? 'Turn off' : 'Turn on',
         danger: remove,
       });

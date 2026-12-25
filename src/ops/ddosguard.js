@@ -15,7 +15,7 @@ import { defineJob } from '../jobs.js';
 import { getServer, parseJSON } from '../models.js';
 import { getSetting } from '../settings.js';
 import { cfFetch, getZoneSetting, setZoneSetting } from '../cloudflare.js';
-import { connectTo, runRemote, asRoot } from './remote.js';
+import { connectTo, runRemote, asRoot, shq } from './remote.js';
 import { serverIps } from './sshguard.js';
 
 /* ------------------------------------------------------------------ whose address is it? */
@@ -210,34 +210,70 @@ const EACH = `each() {
   if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx switchboard-edge; then "$1" "nginx container switchboard-edge" /etc/switchboard/edge/conf.d "docker exec switchboard-edge nginx"; fi
 }`;
 
-const SCAN = `${EACH}
+export const SCAN = `${EACH}
 scan() {
   echo "@@found $1"
   if ! out=$($3 -t 2>&1); then echo "@@broken $(echo "$out" | grep -v 'test failed' | tail -n 1)"; return; fi
-  $3 -T 2>/dev/null | grep -E '^[[:space:]]*(allow[[:space:]]+)?[0-9a-fA-F.:]+/[0-9]+[[:space:];]'
+  $3 -T 2>/dev/null
 }
 each scan; true`;
 
 /**
- * Lines of the nginx config that let only Cloudflare in ("allow 173.245.48.0/20;" or a geo list). With real
- * visitor IPs those rules would look at the visitor's address — and refuse everybody.
+ * Rules in the nginx config (SCAN output) that let only Cloudflare in. They look at the connecting address, which
+ * becomes the visitor's with real visitor IPs — so they would refuse everybody.
+ *  allow: "allow 173.245.48.0/20;" lines — can't be told to look at something else, so real IPs are refused.
+ *  geo:   "geo $var { 173.245.48.0/20 1; }" lists (also with the ranges in an included file) — these can look at
+ *         $realip_remote_addr, the address that really connected, and then work exactly as before.
  */
 export function cloudflareOnlyRules(out) {
-  return out
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => isCloudflareIp(l.replace(/^allow\s+/, '').split('/')[0]));
+  const files = []; // { target, path, text }
+  let target = '';
+  for (const line of out.split('\n')) {
+    const t = line.match(/^@@found (.*)$/);
+    const c = line.match(/^# configuration file (\S+):$/);
+    if (t) target = t[1];
+    else if (c) files.push({ target, path: c[1], text: '' });
+    else if (files.length) files[files.length - 1].text += `${line.replace(/(^|\s)#.*$/, '')}\n`;
+  }
+  const hasCf = (text) => (text.match(/[0-9a-fA-F.:]+(?=\/\d+)/g) || []).some(isCloudflareIp);
+  const allow = [];
+  const geo = [];
+  for (const f of files) {
+    for (const m of f.text.matchAll(/(?:^|[\s;{}])allow\s+([^\s;]+)/g)) if (hasCf(m[1])) allow.push(`allow ${m[1]}; in ${f.path}`);
+    for (const m of f.text.matchAll(/(?:^|[\s;{}])geo\s+(?:\$(\w+)\s+)?\$(\w+)\s*\{([^}]*)\}/g)) {
+      const [, source, name, body] = m;
+      if (source && source !== 'remote_addr') continue; // looks at something real visitor IPs don't change
+      const included = [...body.matchAll(/include\s+([^\s;]+)/g)].some(([, p]) => files.some((x) => x.target === f.target && (x.path === p || x.path.endsWith(`/${p}`)) && hasCf(x.text)));
+      if (hasCf(body) || included) geo.push({ target: f.target, path: f.path, name });
+    }
+  }
+  return { allow, geo };
 }
 
-const APPLY = (remove) => `${EACH}
-N=$(mktemp); O=$(mktemp); trap 'rm -f "$N" "$O"' EXIT; cat > "$N"; bad=0; live=0
+const EDGE_NAME = 'nginx container switchboard-edge';
+/** The file as seen on the server (the container's conf.d is a folder of the server), or null when it is out of reach. */
+const hostPath = (g) => (g.target !== EDGE_NAME ? g.path : g.path.startsWith('/etc/nginx/conf.d/') ? g.path.replace('/etc/nginx/conf.d/', '/etc/switchboard/edge/conf.d/') : null);
+
+export const applyScript = (remove, geo = []) => `${EACH}
+N=$(mktemp); O=$(mktemp); B=$(mktemp -d); trap 'rm -rf "$N" "$O" "$B"' EXIT; cat > "$N"; bad=0; live=0
+edit() { # edit <file> <geo variable>: let that list look at the address that really connected
+  k="$B/$(echo "$1" | tr '/' '_')"
+  if [ ! -f "$k" ]; then cp "$1" "$k"; echo "$1" > "$k.path"; mkdir -p /etc/switchboard/before-realip; cp "$1" "/etc/switchboard/before-realip/$(echo "$1" | tr '/' '_')"; fi
+  sed -E 's/(^|[[:space:];}])geo[[:space:]]+(\\$remote_addr[[:space:]]+)?\\$'"$2"'([[:space:]]*([{]|$))/\\1geo $realip_remote_addr $'"$2"'\\3/' "$1" > "$B/new" && cat "$B/new" > "$1"
+}
 apply() {
   f="$2/${FILE}"; had=0
   [ -f "$f" ] && { cp "$f" "$O"; had=1; }
-  undo() { if [ "$had" = 1 ]; then cat "$O" > "$f"; else rm -f "$f"; fi; }
+  undo() {
+    if [ "$had" = 1 ]; then cat "$O" > "$f"; else rm -f "$f"; fi
+    for p in "$B"/*.path; do [ -f "$p" ] && cat "\${p%.path}" > "$(cat "$p")"; done
+  }
   ${remove ? 'rm -f "$f"' : 'cat "$N" > "$f"; chmod 644 "$f"'}
+  rm -f "$B"/*
+${geo.map((g) => `  [ "$1" = ${shq(g.target)} ] && edit ${shq(hostPath(g))} ${g.name}`).join('\n')}
   if ! out=$($3 -t 2>&1); then undo; bad=1; echo "$1 refused it, nothing changed: $(echo "$out" | grep -v 'test failed' | tail -n 1)" >&2; return; fi
   ${remove ? '' : `if ! $3 -T 2>/dev/null | grep -q '^# configuration file .*/${FILE}:'; then undo; bad=1; echo "$1 does not read $2/*.conf, nothing changed" >&2; return; fi`}
+${geo.map((g) => `  if [ "$1" = ${shq(g.target)} ] && ! $3 -T 2>/dev/null | grep -qE 'geo[[:space:]]+\\$realip_remote_addr[[:space:]]+\\$${g.name}([^A-Za-z0-9_]|$)'; then undo; bad=1; echo "The list \\$${g.name} in ${g.path} could not be changed, nothing changed" >&2; return; fi`).join('\n')}
   if $3 -s reload >/dev/null 2>&1; then live=1; echo "$1: ${remove ? 'removed' : 'on'}"; else echo "$1 is not running — it is used when nginx starts"; fi
 }
 each apply
@@ -248,6 +284,7 @@ defineJob('real-ip', async (ctx, p) => {
   const server = getServer(Number(p.server));
   if (!server) throw new Error('Server not found');
   const remove = p.remove === true;
+  let geo = [];
   const conn = await connectTo(ctx, server);
   try {
     if (!remove) {
@@ -257,12 +294,16 @@ defineJob('real-ip', async (ctx, p) => {
       const broken = scan.match(/^@@broken (.*)$/m);
       if (broken) throw new Error(`nginx already has an error in its config — fix that first: ${broken[1]}`);
       const rules = cloudflareOnlyRules(scan);
-      if (rules.length) {
-        throw new Error(`nginx on ${server.name} lets only Cloudflare's addresses in (${rules[0]} …). With real visitor IPs that rule would refuse every visitor. Move it to the firewall (or check $realip_remote_addr instead), then try again. Nothing changed.`);
+      if (rules.allow.length) {
+        throw new Error(`nginx on ${server.name} lets only Cloudflare's addresses in (${rules.allow[0]}). With real visitor IPs that rule would refuse every visitor. Turn on "Only allow Cloudflare" (the firewall does the same job), remove the allow/deny lines, then try again. Nothing changed.`);
       }
+      const far = rules.geo.find((g) => !hostPath(g));
+      if (far) throw new Error(`The list $${far.name} in ${far.path} (inside the nginx container) checks for Cloudflare's addresses and can't be changed from here: write "geo $realip_remote_addr $${far.name}" there, then try again. Nothing changed.`);
+      geo = rules.geo;
+      for (const g of geo) ctx.log(`${g.path}: the list $${g.name} checks for Cloudflare's addresses. It will look at the address that really connected ($realip_remote_addr), so it keeps working as it does now. A copy of the file is kept in /etc/switchboard/before-realip`);
     }
     ctx.step(remove ? 'Remove it from nginx' : 'Tell nginx to use the visitor\'s address');
-    await runRemote(ctx, conn, asRoot(server, APPLY(remove)), { stdin: remove ? '' : realIpConf(), timeout: 60000, signal: null });
+    await runRemote(ctx, conn, asRoot(server, applyScript(remove, geo)), { stdin: remove ? '' : realIpConf(), timeout: 60000, signal: null });
     update('servers', server.id, { real_ip: remove ? null : now() });
     if (!remove) ctx.log('New requests are now logged with the real visitor IP. The Traffic tab shows them within a minute; older numbers stay as they were.');
     logEvent('success', `Real visitor IPs ${remove ? 'turned off' : 'turned on'} on ${server.name}`, { serverId: server.id, jobId: ctx.id, user: ctx.user });
