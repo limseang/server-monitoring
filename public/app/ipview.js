@@ -3,7 +3,7 @@ import { store, http, toast, confirmBox, openDialog, closeDialog, fmtDate, bytes
 import { Modal } from './components.js';
 import { TrafficChart } from './trafficchart.js';
 
-export const BLOCK_TIMES = [[60, '1 hour'], [1440, '24 hours'], [10080, '7 days'], [0, 'until I unblock it']];
+export const BLOCK_TIMES = [[60, '1 hour'], [1440, '24 hours'], [10080, '7 days'], [43200, '30 days'], [129600, '90 days'], [0, 'forever, until I unblock it']];
 export const openIp = (server, ip) => openDialog('ip', { server, ip });
 
 /** Ask, then block. Returns true when it is blocked. */
@@ -38,6 +38,36 @@ export async function askUnblock(shield) {
     return false;
   }
 }
+
+/** "Change time": a blocked IP gets another end, counted from now. */
+export const BlockTime = {
+  props: { shield: Object },
+  emits: ['done'],
+  setup(props, { emit }) {
+    const pick = ref('');
+    const busy = ref(false);
+    async function change() {
+      const minutes = pick.value;
+      const { id, target } = props.shield;
+      const label = BLOCK_TIMES.find((t) => t[0] === minutes)[1];
+      busy.value = true;
+      try {
+        if (!(await confirmBox({ title: `Change the block of ${target}?`, message: `New time: ${label}${minutes ? ', counted from now' : ''}.\n\nPeople on one mobile network or office can share an IP: they are blocked together.`, confirmText: 'Change time' }))) return;
+        const r = await http.patch(`/shields/${id}`, { minutes });
+        for (const e of r.errors) toast(e, 'error');
+        toast(minutes ? `${target} is blocked until ${fmtDate(r.expires_at)}` : `${target} is blocked forever`, 'success');
+      } catch (e) {
+        toast(e.message, 'error');
+      } finally {
+        pick.value = '';
+        busy.value = false;
+        emit('done');
+      }
+    }
+    return { pick, busy, change, TIMES: BLOCK_TIMES };
+  },
+  template: `<select v-model="pick" :disabled="busy" @change="change" style="max-width:170px" :aria-label="'Change how long ' + shield.target + ' is blocked'"><option value="" disabled>Change time…</option><option v-for="t in TIMES" :key="t[0]" :value="t[0]">{{ t[1] }}</option></select>`,
+};
 
 const statusClass = (s) => (s >= 500 ? 'badge-red' : s >= 400 ? 'badge-amber' : s >= 300 ? 'badge-blue' : 'badge-green');
 
@@ -84,7 +114,7 @@ export const BlockRows = {
       <td v-if="showIp"><button class="link-btn mono" @click="$emit('ip', b)">{{ b.ip }}</button></td>
       <td class="small">{{ fmtDate(b.blocked_at) }}<br><span class="muted">{{ b.server_name }} · {{ b.zones.join(', ') }}</span></td>
       <td class="small">{{ b.user || 'automatic' }}</td><td class="small">{{ b.reason || 'by hand' }}</td>
-      <td class="small"><span v-if="!b.ended_at" class="badge badge-red">blocked now</span> {{ ENDED(b) }}</td>
+      <td class="small"><span v-if="!b.ended_at" class="badge badge-red">blocked now</span> {{ ENDED(b) }}<template v-if="b.changed_at"><br><span class="muted">time changed {{ fmtDate(b.changed_at) }} by {{ b.changed_by || 'Switchboard' }}</span></template></td>
       <td><button v-if="b.has_report" class="btn btn-xs" @click="report(b)">What it did</button></td>
     </tr></tbody>
   </table></div>`,
@@ -116,7 +146,7 @@ export const IpSavedDialog = {
 /* ------------------------------------------------------------------ one IP: counts, what it does, block / unblock, history */
 export const IpDialog = {
   props: { server: Object, ip: String },
-  components: { Modal, TrafficChart, IpReport, BlockRows },
+  components: { Modal, TrafficChart, IpReport, BlockRows, BlockTime },
   setup(props) {
     const o = ref(null);
     const err = ref('');
@@ -157,7 +187,7 @@ export const IpDialog = {
     const unblock = () => change(() => askUnblock(o.value.blocked));
     const tiles = computed(() => [[5, 'Last 5 minutes'], [60, 'Last hour'], [1440, 'Last 24 hours'], [10080, 'Last 7 days']].map(([m, label]) => ({ label, n: o.value.count[m] })));
     const KIND = { cloudflare: 'This is Cloudflare itself, not a visitor. Turn on "Real visitor IPs" to see who is behind it.', own: 'This is a private address or one of your own servers.', allowed: 'This IP is on your "never block" list (Settings → Monitoring).' };
-    return { o, err, log, minutes, blockFor, busy, block, unblock, readLog, tiles, KIND, TIMES: BLOCK_TIMES, RANGES: [[60, '1 hour'], [1440, '24 hours'], [10080, '7 days']], CLS: [{ k: 'req', label: 'Requests', color: 'var(--blue)' }], closeDialog, fmtDate };
+    return { o, err, load, log, minutes, blockFor, busy, block, unblock, readLog, tiles, KIND, TIMES: BLOCK_TIMES, RANGES: [[60, '1 hour'], [1440, '24 hours'], [10080, '7 days']], CLS: [{ k: 'req', label: 'Requests', color: 'var(--blue)' }], closeDialog, fmtDate };
   },
   template: `
   <modal :title="'IP ' + ip" size="xl" @close="closeDialog">
@@ -170,7 +200,7 @@ export const IpDialog = {
         <span v-else class="small"><span class="badge badge-gray">not blocked</span></span>
         <span class="row gap-8 wrap">
           <a class="btn btn-sm btn-ghost" :href="'https://www.abuseipdb.com/check/' + encodeURIComponent(ip)" target="_blank" rel="noopener noreferrer">Who owns it? ↗</a>
-          <button v-if="o.blocked" class="admin-only btn btn-sm" :disabled="busy" @click="unblock">Unblock</button>
+          <span v-if="o.blocked" class="admin-only row gap-8"><block-time :shield="o.blocked" @done="load" /><button class="btn btn-sm" :disabled="busy" @click="unblock">Unblock</button></span>
           <span v-else-if="!o.kind" class="admin-only row gap-8"><select v-model.number="blockFor" style="max-width:170px" aria-label="Block for"><option v-for="t in TIMES" :key="t[0]" :value="t[0]">{{ t[1] }}</option></select><button class="btn btn-sm btn-danger" :disabled="busy" @click="block">Block</button></span>
         </span>
       </div>
@@ -193,7 +223,7 @@ export const IpDialog = {
 /* ------------------------------------------------------------------ card: blocked now + history (all servers) */
 export const BlockedCard = {
   props: { server: Object },
-  components: { BlockRows },
+  components: { BlockRows, BlockTime },
   setup(props) {
     const d = ref(null);
     const tab = ref('now');
@@ -234,7 +264,7 @@ export const BlockedCard = {
     }
     // The details are read on the server where it was blocked, when that one still exists.
     const open = (ip, b) => openIp(b.server_id ? { id: b.server_id, name: b.server_name } : props.server, ip);
-    return { d, tab, list, more, unblock, open, busy, fmtDate };
+    return { d, load, tab, list, more, unblock, open, busy, fmtDate };
   },
   template: `
   <div class="card" v-if="d">
@@ -244,7 +274,7 @@ export const BlockedCard = {
       <div v-if="!d.now.length" class="muted small">No IP is blocked.</div>
       <div v-for="b in d.now" :key="b.id" class="row between wrap gap-8">
         <span class="small"><button class="link-btn mono" @click="open(b.target, b)">{{ b.target }}</button> <span class="muted">in {{ b.zones.map(z => z.name).join(', ') }} · since {{ fmtDate(b.created_at) }} · {{ b.expires_at ? 'until ' + fmtDate(b.expires_at) : 'no end' }} · {{ b.user || 'automatic' }}</span><span v-if="b.error" class="text-amber"><br>{{ b.error }}</span></span>
-        <button class="admin-only btn btn-xs" :disabled="busy" @click="unblock(b)">Unblock</button>
+        <span class="admin-only row gap-8"><block-time :shield="b" @done="load" /><button class="btn btn-sm" :disabled="busy" @click="unblock(b)">Unblock</button></span>
       </div>
     </div>
     <template v-else>

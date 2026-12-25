@@ -175,3 +175,48 @@ test('cloudflareOnlyRules: allow lines stop it, geo lists are found where they c
   assert.deepEqual(r.geo.map((x) => [x.path, x.name]), [['/etc/nginx/nginx.conf', 'a'], ['/etc/nginx/conf.d/m.conf', 'b']]);
   assert.equal(g.cloudflareOnlyRules(dump(['/x', 'location / { allow 173.245.48.0/20; deny all; }'])).allow.length, 1);
 });
+
+test('a short block becomes longer, forever, or shorter; the history says who changed it', async () => {
+  const s = liveServer('longer');
+  cf.rules.clear();
+  await g.blockIp(s, '8.8.8.1', { minutes: 10, auto: true });
+  const id = g.listShields()[0].id;
+  const end = () => get('SELECT s.expires_at, b.until_at, b.changed_by FROM shields s JOIN ip_blocks b ON b.ip = s.target AND b.ended_at IS NULL WHERE s.id = ?', id);
+  const inMinutes = (t) => Math.round((Date.parse(t) - Date.now()) / 60000);
+
+  await g.changeBlock(id, { minutes: 10080, user: 'admin' });
+  assert.equal(inMinutes(end().expires_at), 10080);
+  assert.equal(end().until_at, end().expires_at);
+  assert.equal(end().changed_by, 'admin');
+  assert.match(lastEvent(s).message, /8\.8\.8\.1 changed: for 7 days from now/);
+
+  await g.changeBlock(id, { minutes: 0, user: 'admin' });
+  assert.equal(end().until_at, null);
+  await g.blockIp(s, '8.8.8.1', { minutes: 10, auto: true }); // an automatic block never makes it shorter
+  assert.equal(end().expires_at, null);
+  await g.sweepShields();
+  assert.equal(cf.rules.size, 1, 'one rule all the time');
+
+  await g.changeBlock(id, { minutes: 60 });
+  assert.equal(inMinutes(end().expires_at), 60);
+
+  // Made longer in the same moment as its time is over: it stays blocked.
+  run('UPDATE shields SET expires_at = ? WHERE id = ?', new Date(Date.now() - 1000).toISOString(), id);
+  await Promise.all([g.changeBlock(id, { minutes: 1440 }), g.sweepShields()]);
+  assert.equal(cf.rules.size, 1);
+  await g.removeShield(id, { user: 'admin' });
+  await assert.rejects(g.changeBlock(id, { minutes: 60 }), /has just ended/);
+});
+
+test('changing the time after unblocking failed halfway blocks it everywhere again', async () => {
+  const s = liveServer('half');
+  cf.rules.clear();
+  await g.blockIp(s, '8.8.8.2', { minutes: 10 });
+  const id = g.listShields()[0].id;
+  cf.rules.clear();
+  update('shields', id, { zones: '[]', error: 'refused' }); // gone from z1, still open for another zone
+  await g.changeBlock(id, { minutes: 0 });
+  assert.equal(cf.rules.size, 1);
+  assert.equal(g.listShields()[0].error, null);
+  await g.removeShield(id);
+});
