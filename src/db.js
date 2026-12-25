@@ -486,6 +486,30 @@ const MIGRATIONS = [
   `
   ALTER TABLE servers ADD COLUMN web_guard TEXT;
   `,
+  // v27: history of blocked IPs — kept for good. report = what the IP did (from the nginx logs, when it was blocked);
+  //      ended_how: 'time' (its time was over) | 'user' (unblocked by hand). server_name stays when the server is deleted.
+  `
+  CREATE TABLE ip_blocks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip TEXT NOT NULL,
+    server_id INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+    server_name TEXT,
+    zones TEXT NOT NULL,
+    reason TEXT,
+    user TEXT,
+    blocked_at TEXT NOT NULL,
+    until_at TEXT,
+    ended_at TEXT,
+    ended_by TEXT,
+    ended_how TEXT,
+    report TEXT
+  );
+  CREATE INDEX ip_blocks_ip ON ip_blocks (ip);
+  INSERT INTO ip_blocks (ip, server_id, server_name, zones, reason, user, blocked_at, until_at)
+    SELECT target, server_id, (SELECT name FROM servers WHERE id = server_id),
+      (SELECT json_group_array(json_extract(value, '$.name')) FROM json_each(shields.zones)), reason, user, created_at, expires_at
+    FROM shields WHERE kind = 'ip' ORDER BY id;
+  `,
 ];
 
 const current = db.prepare('PRAGMA user_version').get().user_version;

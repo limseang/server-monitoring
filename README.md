@@ -186,6 +186,8 @@ Switchboard reads what's new in each server's nginx access logs every minute (st
 
 5. **Only allow Cloudflare**: without it, someone who knows the server's own IP goes around Cloudflare and every block. The server's firewall (iptables, also for Docker's published ports) then takes ports 80/443 only from Cloudflare, private networks, your servers and Switchboard. SSH and other ports are not touched. It is refused while a website is not on the orange cloud (a database address such as `db.example.com` must stay grey and is fine), tested by opening the sites afterwards, and undone when one stops answering. Switchboard updates the list every minute, so its own IP may change. By hand on the server: `sudo sh /etc/switchboard/webguard/off.sh`.
 
+**What did an IP do?** Click it under *Top IP addresses* (or in the alert): requests per hour, day and week, the pages it asked for, answers, program, its last 100 requests, and hints such as "looks for weak spots". Read from the server's nginx logs, rotated ones too; passwords and tokens in addresses are hidden. **Blocked IPs** (same tab) lists what is blocked now, with *Unblock*, and the history of every block: who, when, why, how it ended, and what the IP did at that moment. The history is never deleted.
+
 A very large flood straight at the server's IP can fill its connection before the firewall sees it: only your hosting provider can stop that.
 </details>
 

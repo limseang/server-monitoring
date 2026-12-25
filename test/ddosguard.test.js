@@ -119,6 +119,12 @@ test('blocking twice makes one rule; the sweep removes it when its time is over'
   await g.sweepShields();
   assert.equal(cf.rules.size, 0);
   assert.equal(g.listShields().length, 0);
+  // The history keeps it: one block, ended by time.
+  assert.deepEqual(all("SELECT ended_how, server_name, reason FROM ip_blocks WHERE ip = '8.8.8.8'").map((b) => ({ ...b })), [{ ended_how: 'time', server_name: 'flooded', reason: '5000 requests in 5 minutes on flooded' }]);
+  // Blocked again and unblocked by hand: a second entry.
+  await g.blockIp(s, '8.8.8.8', { user: 'admin' });
+  await g.removeShield(g.listShields()[0].id, { user: 'admin' });
+  assert.deepEqual(all("SELECT ended_how, ended_by FROM ip_blocks WHERE ip = '8.8.8.8' ORDER BY id").map((b) => ({ ...b })), [{ ended_how: 'time', ended_by: null }, { ended_how: 'user', ended_by: 'admin' }]);
 });
 
 test('a rule already deleted in Cloudflare can still be removed here', async () => {

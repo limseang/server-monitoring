@@ -13,6 +13,7 @@ import { RemoveDeploymentDialog, DeleteProjectDialog, ResetServerDialog, Reinsta
 import { CleanupDialog } from './cleanupdialog.js';
 import { SshGuardDialog } from './sshguard.js';
 import { WebGuardDialog } from './ddosguard.js';
+import { IpDialog, IpSavedDialog } from './ipview.js';
 import { CopyProjectDialog } from './copydialog.js';
 import { DbCompareDialog } from './dbcompare.js';
 import { LinkGithubDialog, CloneGuideDialog, ProjectGuideDialog } from './gitlink.js';
@@ -966,6 +967,8 @@ export const DIALOGS = {
   'server-cleanup': CleanupDialog,
   'ssh-guard': SshGuardDialog,
   'web-guard': WebGuardDialog,
+  ip: IpDialog,
+  'ip-saved': IpSavedDialog,
   'remove-deployment': RemoveDeploymentDialog,
   'delete-project': DeleteProjectDialog,
   'lb-setup': LbSetupDialog,
